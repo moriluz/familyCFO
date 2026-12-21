@@ -1,10 +1,11 @@
 import type { DB } from '../db/connection.js';
 import {
   addDays, cycleFor, cycleStartDay, dayInMonth, daysBetween, getSetting, loadTransactions,
-  merchantKey, round, today, trimmedMean, type Tx,
+  merchantKey, round, settlesByCategory, today, trimmedMean, type Tx,
 } from './common.js';
 import { upcomingCardCharges, type CardCharge } from './cards.js';
 import { listScheduled, type ScheduledItem } from './scheduled.js';
+import { isDueInMonth } from './interval.js';
 import { listPlanned, plannedPayments } from './planned.js';
 
 export interface ForecastEvent {
@@ -76,7 +77,10 @@ export function alreadyPosted(item: ScheduledItem, date: string, txs: Tx[]): boo
   return txs.some(t => t.accountId === item.bank_account_id
     && (t.accountKind === 'bank' ? t.processedDate : t.date).slice(0, 7) === month
     && Math.sign(t.amount) === Math.sign(item.amount)
-    && (t.merchant === pattern || t.merchant.includes(pattern)));
+    && (item.category_id == null || t.categoryId == null || item.category_id === t.categoryId)
+    && (t.merchant === pattern || t.merchant.includes(pattern))
+    || settlesByCategory({ category_id: item.category_id, amount: item.amount, account_id: item.bank_account_id }, t)
+      && (t.accountKind === 'bank' ? t.processedDate : t.date).slice(0, 7) === month);
 }
 
 /**
@@ -85,7 +89,8 @@ export function alreadyPosted(item: ScheduledItem, date: string, txs: Tx[]): boo
  * 3 months, per account.
  */
 export function dynamicDailyRate(txs: Tx[], accountId: string, scheduled: ScheduledItem[], asOf: string): number {
-  const patterns = scheduled.filter(s => s.bank_account_id === accountId).map(s => s.match_pattern ?? merchantKey(s.name));
+  const patterns = scheduled.filter(s => s.bank_account_id === accountId)
+    .map(s => ({ pattern: s.match_pattern ?? merchantKey(s.name), categoryId: s.category_id }));
   const accountOf = new Map(txs.map(t => [t.id, t.accountId]));
   // card purchases charged straight to this account (debit cards, or single immediate charges such
   // as foreign-currency purchases) — their bank rows are card_payment, so count the purchase itself
@@ -97,7 +102,8 @@ export function dynamicDailyRate(txs: Tx[], accountId: string, scheduled: Schedu
     const end = addDays(asOf, -30 * (i - 1));
     const direct = txs
       .filter(t => t.accountId === accountId && t.kind === 'expense' && t.processedDate >= start && t.processedDate < end
-        && !t.fixed && !patterns.some(p => t.merchant === p || t.merchant.includes(p)))
+        && !t.fixed && !patterns.some(p => (p.categoryId == null || t.categoryId == null || p.categoryId === t.categoryId)
+          && (t.merchant === p.pattern || t.merchant.includes(p.pattern))))
       .reduce((acc, t) => acc - t.amount, 0);
     const viaDebitCard = txs
       .filter(t => paidHere(t) && t.kind === 'expense' && t.date >= start && t.date < end)
@@ -122,6 +128,7 @@ export function projectForecast(input: ForecastInput): Omit<Forecast, 'cycle' | 
       if (date <= asOf || date > horizonEnd) continue;
       if (item.start_date && date < item.start_date) continue;
       if (item.end_date && date > item.end_date) continue;
+      if (!isDueInMonth(item, date.slice(0, 7))) continue;
       if (alreadyPosted(item, date, txs)) continue;
       events.push({ date, accountId: item.bank_account_id, name: item.name, kind: item.kind, amount: item.amount,
         memberId: item.member_id, estimated: item.amount_mode === 'estimated', source: 'scheduled' });
@@ -157,6 +164,7 @@ export function projectForecast(input: ForecastInput): Omit<Forecast, 'cycle' | 
     for (let d = new Date(`${asOf.slice(0, 7)}-01T12:00:00Z`); d.toISOString().slice(0, 10) <= horizonEnd; d.setUTCMonth(d.getUTCMonth() + 1)) {
       const date = dayInMonth(d.getUTCFullYear(), d.getUTCMonth(), item.day_of_month);
       if (date <= asOf || date > horizonEnd || cardMonths.has(`${item.card_account_id}|${date.slice(0, 7)}`)) continue;
+      if (!isDueInMonth(item, date.slice(0, 7))) continue;
       // a statement for this card already charged this month
       if (txs.some(t => t.accountId === item.card_account_id && t.processedDate.slice(0, 7) === date.slice(0, 7) && t.processedDate <= asOf)) continue;
       events.push({ date, accountId: item.bank_account_id!, name: item.name, kind: 'card_charge', amount: item.amount,

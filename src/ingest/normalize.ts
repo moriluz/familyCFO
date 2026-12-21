@@ -35,6 +35,14 @@ export function localDate(iso: string): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem' }).format(new Date(iso));
 }
 
+/** Day of week in Israel for a purchase-date ISO string: 0 = Sunday … 6 = Saturday. */
+export function weekdayInIsrael(iso: string): number {
+  const ymd = /^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso : localDate(iso);
+  const [y, m, d] = ymd.split('-').map(Number);
+  // Noon UTC of that calendar date — the weekday of a Y-M-D does not depend on time zone.
+  return new Date(Date.UTC(y, m - 1, d, 12, 0, 0)).getUTCDay();
+}
+
 /** The pre-migration identifier: md5(account|date|description|amount|currency). */
 export function legacyIdentifier(accountId: string, date: string, description: string,
   originalAmount: number, originalCurrency: string): string {
@@ -49,18 +57,28 @@ export function legacyIdentifier(accountId: string, date: string, description: s
  * - Without one, the legacy hash is used. Identical rows on the same day (two coffees)
  *   get an occurrence suffix so both are kept — the old scheme silently merged them.
  */
+function asAmount(value: unknown, fallback = 0): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number(value.replace(/,/g, ''));
+    if (Number.isFinite(n)) return n;
+  }
+  return fallback;
+}
+
 export function normalizeTransactions(accountId: string, txns: ScrapedTransaction[]): NormalizedTransaction[] {
   const seen = new Map<string, number>();
 
   return txns.map(txn => {
     const originalCurrency = txn.originalCurrency || 'ILS';
-    const chargedAmount = txn.chargedAmount ?? txn.originalAmount;
+    const originalAmount = asAmount(txn.originalAmount, asAmount(txn.chargedAmount, 0));
+    const chargedAmount = asAmount(txn.chargedAmount, originalAmount);
     const bankIdentifier = txn.identifier != null && String(txn.identifier).trim() !== ''
       ? String(txn.identifier).trim() : null;
-    const legacy = legacyIdentifier(accountId, txn.date, txn.description, txn.originalAmount, originalCurrency);
+    const legacy = legacyIdentifier(accountId, txn.date, txn.description, originalAmount, originalCurrency);
 
     const baseKey = bankIdentifier
-      ? md5(`ref|${accountId}|${bankIdentifier}|${dateKey(txn.date)}|${txn.originalAmount}|${txn.installments?.number ?? ''}`)
+      ? md5(`ref|${accountId}|${bankIdentifier}|${dateKey(txn.date)}|${originalAmount}|${txn.installments?.number ?? ''}`)
       : legacy;
     const occurrence = seen.get(baseKey) ?? 0;
     seen.set(baseKey, occurrence + 1);
@@ -73,7 +91,7 @@ export function normalizeTransactions(accountId: string, txns: ScrapedTransactio
       processedDate: txn.processedDate || null,
       description: txn.description,
       memo: txn.memo || null,
-      originalAmount: txn.originalAmount,
+      originalAmount,
       originalCurrency,
       chargedAmount,
       chargedCurrency: txn.chargedCurrency || 'ILS',

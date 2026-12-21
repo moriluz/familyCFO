@@ -54,6 +54,25 @@ export interface Tx {
   /** the card charges each purchase to the bank right away instead of a monthly statement */
   accountIsDebit: boolean;
   bankIdentifier: string | null;
+  /** extra bank detail (Mizrahi: "שם המוטב …, מהות …, חשבון …") */
+  memo: string | null;
+  /** the other side of a transfer (beneficiary/payer name) parsed from the bank's detail fields */
+  counterparty: string | null;
+}
+
+/** Beneficiary / payer name from the bank's per-transaction detail fields (Mizrahi additionalInformation). */
+export function counterpartyOf(rawJson: string | null | undefined): string | null {
+  if (!rawJson || !rawJson.includes('additionalInformation')) return null;
+  try {
+    const info = JSON.parse(rawJson)?.additionalInformation as Record<string, unknown> | undefined;
+    if (!info || typeof info !== 'object') return null;
+    for (const [label, value] of Object.entries(info)) {
+      if (label.trim().startsWith('שם') && typeof value === 'string' && value.trim()) return value.trim();
+    }
+  } catch {
+    // malformed raw JSON — no counterparty
+  }
+  return null;
 }
 
 /** Transfers and card-bill payments move money between own accounts — never income or spend. */
@@ -79,6 +98,19 @@ export function commitmentMatchers(db: DB, statuses: string[] = ['confirmed']): 
         && (merchantKey(description).includes(pattern) || description.toLowerCase().includes(pattern)),
     };
   });
+}
+
+/**
+ * Paid by a different description: a row in the item's category, on its account, in the item's direction and within
+ * 10% of its amount settles a scheduled item even when the bank words it differently (e.g. December's rent went
+ * out as a foreign-bank transfer instead of the usual cheque). Needs the row to be categorised.
+ */
+export function settlesByCategory(
+  item: { category_id: number | null; amount: number; account_id: string | null },
+  t: { accountId: string; categoryId: number | null; amount: number },
+): boolean {
+  return item.category_id != null && t.categoryId === item.category_id && t.accountId === item.account_id
+    && Math.sign(t.amount) === Math.sign(item.amount) && Math.abs(Math.abs(t.amount) - Math.abs(item.amount)) <= Math.abs(item.amount) * 0.1;
 }
 
 export function merchantKey(description: string): string {
@@ -189,6 +221,8 @@ export function loadTransactions(db: DB, opts: LoadOptions = {}): Tx[] {
       settledByTxnId: settledBy.get(r.id) ?? null,
       accountIsDebit: !!r.is_debit,
       bankIdentifier: r.bank_identifier ?? null,
+      memo: r.memo ?? null,
+      counterparty: counterpartyOf(r.raw_json),
     });
   }
   return txs;
@@ -212,7 +246,8 @@ export function filterTx(txs: Tx[], f: TxFilter): Tx[] {
     // a parent category includes its sub-categories
     (f.categoryId == null || t.categoryId === f.categoryId || t.categoryParentId === f.categoryId) &&
     (f.accountId == null || t.accountId === f.accountId) &&
-    (!q || t.description.toLowerCase().includes(q) || (t.notes ?? '').toLowerCase().includes(q)));
+    (!q || t.description.toLowerCase().includes(q) || (t.notes ?? '').toLowerCase().includes(q)
+      || (t.memo ?? '').toLowerCase().includes(q)));
 }
 
 /** Household spend of one row, net of confirmed paybacks (positive number, 0 for non-spend). */

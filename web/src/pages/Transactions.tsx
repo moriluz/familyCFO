@@ -247,6 +247,11 @@ export default function Transactions() {
                   </td>
                   <td>
                     <div className="w-32 truncate font-medium sm:w-auto sm:max-w-72">{t.description}</div>
+                    {(t.counterparty || t.memo) && (
+                      <div className="w-32 truncate text-[11px] text-zinc-500 sm:w-auto sm:max-w-72" title={t.memo ?? undefined}>
+                        {t.counterparty ? `↦ ${t.counterparty}` : t.memo}
+                      </div>
+                    )}
                     <div className="mt-0.5 flex w-32 flex-wrap items-center gap-1 text-[11px] text-zinc-500 empty:hidden sm:w-auto sm:max-w-72 max-sm:[&_.chip]:whitespace-normal">
                       {t.accountKind === 'manual' && <span className="chip gap-1" title="הוזן ידנית — לא מופיע באף חשבון או כרטיס"><PenLine className="h-3 w-3" />ידני</span>}
                       {t.kind !== 'expense' && <span className="chip">{KIND_LABELS[t.kind] ?? t.kind}</span>}

@@ -1,6 +1,8 @@
 import type { DB } from './connection.js';
 import { BANK_COMPANIES, friendlyAccountName } from './migrations.js';
 import { dateKey, normalizeTransactions, type NormalizedTransaction, type ScrapedAccount } from '../ingest/normalize.js';
+import { findPendingMatch, supersedePendingDuplicates } from '../ingest/pending.js';
+import { findBankRenameMatch, scrapeRange } from '../ingest/bankDuplicates.js';
 
 export interface SaveResult {
   insertedIds: number[];
@@ -47,14 +49,6 @@ export function saveTransactions(db: DB, txns: NormalizedTransaction[]): SaveRes
   const legacyMatch = db.prepare(
     `SELECT id FROM transactions WHERE identifier = ? AND bank_identifier IS NULL`
   ).pluck();
-  // A pending row that has since completed (completed rows get a reference and a charged amount)
-  const pendingMatch = db.prepare(`
-    SELECT id FROM transactions
-    WHERE account_id = ? AND substr(date, 1, 10) = ? AND description = ? AND original_amount = ?
-      AND (status = 'pending' OR (status IS NULL AND charged_amount = 0)) AND identifier != ?
-    LIMIT 1
-  `).pluck();
-
   // Same transaction, different reference: some banks (Hapoalim) renumber the reference between scrapes.
   // Candidates are matched one-to-one, so two identical coffees on the same day stay two rows.
   const sameRow = db.prepare(`
@@ -66,7 +60,9 @@ export function saveTransactions(db: DB, txns: NormalizedTransaction[]): SaveRes
 
   const updateBankFields = db.prepare(`
     UPDATE transactions SET
-      identifier = @identifier, date = @date, processed_date = @processedDate, memo = @memo,
+      identifier = @identifier, date = @date, processed_date = @processedDate,
+      -- a scrape without per-transaction details must not wipe a memo fetched earlier
+      memo = COALESCE(@memo, memo),
       charged_amount = @chargedAmount, charged_currency = @chargedCurrency, status = @status,
       txn_type = @txnType, installment_number = @installmentNumber,
       installment_total = @installmentTotal, bank_identifier = @bankIdentifier,
@@ -74,6 +70,7 @@ export function saveTransactions(db: DB, txns: NormalizedTransaction[]): SaveRes
       raw_json = COALESCE(@rawJson, raw_json), updated_at = CURRENT_TIMESTAMP
     WHERE id = @id
   `);
+  const rename = db.prepare(`UPDATE transactions SET description = @description WHERE id = @id`);
   const insert = db.prepare(`
     INSERT INTO transactions (identifier, account_id, date, processed_date, description, memo,
       original_amount, original_currency, charged_amount, charged_currency, status, txn_type,
@@ -88,6 +85,7 @@ export function saveTransactions(db: DB, txns: NormalizedTransaction[]): SaveRes
 
   const incoming = new Set(txns.map(t => t.identifier));
   const claimed = new Set<number>();
+  const range = scrapeRange(txns.map(t => t.date));
   const fuzzyMatch = (t: NormalizedTransaction): number | undefined => {
     const rows = sameRow.all(t.accountId, dateKey(t.date), t.description, t.chargedAmount, t.installmentNumber ?? 0) as { id: number; identifier: string }[];
     // skip rows another incoming transaction will match by its own identifier
@@ -95,19 +93,28 @@ export function saveTransactions(db: DB, txns: NormalizedTransaction[]): SaveRes
   };
 
   db.transaction(() => {
-    for (const t of txns) {
+    for (const raw of txns) {
+      const t = {
+        ...raw,
+        originalAmount: Number.isFinite(raw.originalAmount) ? raw.originalAmount
+          : (Number.isFinite(raw.chargedAmount) ? raw.chargedAmount : 0),
+        chargedAmount: Number.isFinite(raw.chargedAmount) ? raw.chargedAmount
+          : (Number.isFinite(raw.originalAmount) ? raw.originalAmount : 0),
+      };
       const existingId =
         (byIdentifier.get(t.identifier) as number | undefined) ??
         // rows saved before the migration carry the legacy identifier and no bank reference
         (t.bankIdentifier ? legacyMatch.get(t.legacyIdentifier) as number | undefined : undefined) ??
-        (t.status !== 'pending' && t.chargedAmount !== 0
-          ? pendingMatch.get(t.accountId, dateKey(t.date), t.description, t.originalAmount, t.identifier) as number | undefined
-          : undefined) ??
+        findPendingMatch(db, t, claimed, incoming) ??
         fuzzyMatch(t);
-      if (existingId != null) claimed.add(existingId);
+      // a bank row the bank re-described / re-numbered / re-dated since the last scrape (last resort, bank accounts only)
+      const renamedId = existingId == null ? findBankRenameMatch(db, t, claimed, incoming, range) : undefined;
+      const matchedId = existingId ?? renamedId;
+      if (matchedId != null) claimed.add(matchedId);
 
-      if (existingId != null) {
-        updateBankFields.run({ ...t, id: existingId });
+      if (matchedId != null) {
+        updateBankFields.run({ ...t, id: matchedId });
+        if (renamedId != null) rename.run({ id: renamedId, description: t.description });
         updated++;
       } else {
         const id = Number(insert.run(t).lastInsertRowid);
@@ -116,6 +123,10 @@ export function saveTransactions(db: DB, txns: NormalizedTransaction[]): SaveRes
       }
     }
   })();
+
+  // Both rows may already be stored (the completed scrape landed as a new identifier
+  // before the pending match had a date window). Merge any leftovers.
+  supersedePendingDuplicates(db);
 
   return { insertedIds, updated };
 }

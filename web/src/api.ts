@@ -22,6 +22,8 @@ export interface Tx {
   status: string | null; txnType: string | null; installmentNumber: number | null; installmentTotal: number | null;
   tagIds: number[]; paybackTotal: number; linkedInflow: boolean; categorySource: string | null; notes: string | null; excluded?: boolean;
   matchedTxnId?: number | null; settledByTxnId?: number | null;
+  /** extra bank detail (Mizrahi: beneficiary, essence, account) and the parsed beneficiary/payer name */
+  memo?: string | null; counterparty?: string | null;
   /** the other side of an immediate card charge (bank "ויזה" row ↔ card purchase) */
   link?: { id: number; description: string; account: string | null; date: string } | null;
 }
@@ -103,6 +105,7 @@ export interface InstallmentPlan {
 }
 export interface ScheduledItem {
   id: number; name: string; kind: string; amount: number; amountMode: 'fixed' | 'estimated'; dayOfMonth: number;
+  intervalMonths?: number;
   bankAccountId: string | null; memberId: number | null; categoryId: number | null; matchPattern: string | null;
   cardAccountId: string | null; liabilityId: number | null; startDate: string | null; endDate: string | null;
   status: 'suggested' | 'confirmed' | 'dismissed';
@@ -132,6 +135,7 @@ export interface Link {
 export interface Rule {
   id: number; matchType: string; pattern: string; accountId: string | null; setCategoryId: number | null;
   setBusinessId: number | null; setBusinessSharePct: number | null; setMemberId: number | null; setKind: string | null; setTagIds: string | null;
+  weekdays?: number[] | null; excludePattern?: string | null; chargeDirection?: 'debit' | 'credit' | null; priority?: number;
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -173,6 +177,7 @@ export interface Commitment {
   expected: number; actual: number; state: 'paid' | 'partial' | 'pending' | 'missing'; txIds: number[];
   estimated: boolean; liabilityId: number | null;
   payingAccountId: string | null; chargeDate: string | null;
+  intervalMonths?: number;
 }
 export interface MonthPlan {
   cycle: { key: string; start: string; end: string }; asOf: string; commitments: Commitment[];

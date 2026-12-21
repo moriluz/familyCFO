@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { DB } from '../../db/connection.js';
 import { cycleByKey, cycleStartDay, filterTx, incomeOf, loadTransactions, merchantKey, NON_SPEND_KINDS, refundOf, spendOf, type Tx } from '../../analytics/common.js';
-import { applyRules, deriveKinds } from '../../ingest/classify.js';
+import { applyRules, deriveKinds, parseWeekdays } from '../../ingest/classify.js';
 import { localDate } from '../../ingest/normalize.js';
 import { pickColumns, toApi } from '../crud.js';
 import { MANUAL_ACCOUNT_ID } from '../../db/migrations.js';
@@ -252,7 +252,15 @@ export function transactionRoutes(app: FastifyInstance, db: DB): void {
   });
 
   // ---- rules ------------------------------------------------------------------------------
-  app.get('/api/rules', async () => (db.prepare(`SELECT * FROM category_rules ORDER BY priority DESC, id DESC`).all() as Record<string, unknown>[]).map(toApi));
+  const ruleToApi = (row: Record<string, unknown>) => {
+    const r = toApi(row);
+    if (typeof r.weekdays === 'string') {
+      try { r.weekdays = JSON.parse(r.weekdays as string); }
+      catch { /* leave the raw string */ }
+    }
+    return r;
+  };
+  app.get('/api/rules', async () => (db.prepare(`SELECT * FROM category_rules ORDER BY priority DESC, id DESC`).all() as Record<string, unknown>[]).map(ruleToApi));
 
   app.post('/api/rules', async req => {
     const body = req.body as Record<string, unknown> & { tagIds?: number[]; applyToExisting?: boolean; fromTransactionId?: number };
@@ -262,25 +270,32 @@ export function transactionRoutes(app: FastifyInstance, db: DB): void {
       const desc = db.prepare(`SELECT description FROM transactions WHERE id = ?`).pluck().get(body.fromTransactionId) as string;
       pattern = merchantKey(desc);
     }
+    const weekdays = body.weekdays != null ? parseWeekdays(body.weekdays) : null;
+    const chargeDirection = body.chargeDirection === 'debit' || body.chargeDirection === 'credit' ? body.chargeDirection : null;
     const values = {
       match_type: body.matchType ?? 'contains',
       pattern,
       account_id: body.accountId ?? null,
       min_amount: body.minAmount ?? null,
       max_amount: body.maxAmount ?? null,
-      set_category_id: body.setCategoryId ?? null,
+      set_category_id: body.setCategoryId ?? body.categoryId ?? null,
       set_business_id: body.setBusinessId ?? null,
       set_business_share_pct: body.setBusinessSharePct ?? null,
       set_member_id: body.setMemberId ?? null,
       set_kind: body.setKind ?? null,
       set_tag_ids: body.tagIds?.length ? JSON.stringify(body.tagIds) : null,
       priority: body.priority ?? 10,
+      weekdays: weekdays ? JSON.stringify(weekdays) : null,
+      exclude_pattern: (body.excludePattern as string | undefined)?.trim() || null,
+      charge_direction: chargeDirection,
     };
     const id = Number(db.prepare(`
       INSERT INTO category_rules (match_type, pattern, account_id, min_amount, max_amount, set_category_id,
-        set_business_id, set_business_share_pct, set_member_id, set_kind, set_tag_ids, priority)
+        set_business_id, set_business_share_pct, set_member_id, set_kind, set_tag_ids, priority,
+        weekdays, exclude_pattern, charge_direction)
       VALUES (@match_type, @pattern, @account_id, @min_amount, @max_amount, @set_category_id,
-        @set_business_id, @set_business_share_pct, @set_member_id, @set_kind, @set_tag_ids, @priority)
+        @set_business_id, @set_business_share_pct, @set_member_id, @set_kind, @set_tag_ids, @priority,
+        @weekdays, @exclude_pattern, @charge_direction)
     `).run(values).lastInsertRowid);
     const applied = body.applyToExisting === false ? [] : applyRules(db, 'all');
     if (applied.length) deriveKinds(db, applied);
