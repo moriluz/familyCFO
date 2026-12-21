@@ -8,7 +8,15 @@ accounts.json
 *.db
 *.db-shm
 *.db-wal
+*.db.bak*
 backups/
+
+# backup copies (e.g. src/scraper.ts.bak)
+*.bak
+
+# PDFs are personal documents (insurance reports, policies); the sample docs stay committable
+*.pdf
+!docs/examples/**/*.pdf
 
 # imported documents and reports — personal data
 data/
