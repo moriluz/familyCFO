@@ -272,7 +272,7 @@ export function recurringTransfers(txs: Tx[], asOf = new Date().toISOString().sl
  * (e.g. Hapoalim "ויזה" with the card's last 4 digits as reference); otherwise the card's own
  * rows grouped by charge date.
  */
-function cardChargeProfile(txs: Tx[], cardId: string): { amount: number; day: number } | null {
+function cardChargeProfile(txs: Tx[], cardId: string, asOf = today()): { amount: number; day: number } | null {
   const suffix = cardId.split(':')[1]?.slice(-4);
   const bills = txs
     .filter(t => t.accountKind === 'bank' && t.kind === 'card_payment' && t.matchedTxnId == null && -t.amount >= 1000
@@ -291,9 +291,17 @@ function cardChargeProfile(txs: Tx[], cardId: string): { amount: number; day: nu
     const cur = byDate.get(t.processedDate) ?? { amount: 0, count: 0 };
     byDate.set(t.processedDate, { amount: cur.amount - t.amount, count: cur.count + 1 });
   }
-  // a statement charges many purchases on one date; single rows are purchases without a charge date
-  const statements = [...byDate.entries()].filter(([, s]) => s.amount > 0 && s.count >= 3)
-    .sort(([a], [b]) => a.localeCompare(b)).slice(-3);
+  // a statement charges many purchases on one date; single rows are purchases without a charge date.
+  // Only statements already charged: a future one holds just what the card reported so far (installments, a few purchases)
+  // the main statement of each month: a few rows charged on another day (immediate charges) aren't a statement
+  const byMonth = new Map<string, [string, { amount: number; count: number }]>();
+  for (const entry of byDate) {
+    const [date, st] = entry;
+    if (date > asOf || st.amount <= 0 || st.count < 3) continue;
+    const cur = byMonth.get(date.slice(0, 7));
+    if (!cur || st.amount > cur[1].amount) byMonth.set(date.slice(0, 7), entry);
+  }
+  const statements = [...byMonth.values()].sort(([a], [b]) => a.localeCompare(b)).slice(-3);
   if (!statements.length) return null;
   const amounts = statements.map(([, s]) => s.amount).sort((a, b) => a - b);
   const days = statements.map(([d]) => Number(d.slice(8, 10))).sort((a, b) => a - b);
