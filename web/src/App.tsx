@@ -4,7 +4,7 @@ import { useQuery } from '@tanstack/react-query';
 import { motion } from 'motion/react';
 import {
   ArrowLeftRight, ChartColumn, Bell, Briefcase, CalendarCheck, Home, Layers, LayoutDashboard, Lightbulb, Menu, PieChart,
-  ChartCandlestick, Settings2, ShieldCheck, Sunset, Tags, TrendingUp, Umbrella, Wallet, X, type LucideIcon,
+  ChartCandlestick, FlaskConical, Settings2, ShieldCheck, Sunset, Tags, TrendingUp, Umbrella, Wallet, X, type LucideIcon,
 } from 'lucide-react';
 import { api, type Alert } from './api';
 import { useFilters, useMeta } from './state';
@@ -25,6 +25,7 @@ import Insurance from './pages/Insurance';
 import Pension from './pages/Pension';
 import Retirement from './pages/Retirement';
 import Investments from './pages/Investments';
+import WhatIf from './pages/WhatIf';
 import { Picker, Segmented } from './components/ui';
 import { AgentChat } from './components/AgentChat';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/kit/tooltip';
@@ -38,6 +39,7 @@ const NAV: { to: string; label: string; icon: LucideIcon }[] = [
   { to: '/budgets', label: 'תקציב', icon: PieChart },
   { to: '/trends', label: 'מגמות הוצאות', icon: ChartColumn },
   { to: '/cashflow', label: 'תזרים ותחזית', icon: TrendingUp },
+  { to: '/whatif', label: 'מה אם', icon: FlaskConical },
   { to: '/insights', label: 'תובנות והתראות', icon: Lightbulb },
   { to: '/events', label: 'אירועים ותגיות', icon: Tags },
   { to: '/businesses', label: 'עסקים', icon: Briefcase },
@@ -260,6 +262,7 @@ export default function App() {
               <Route path="/retirement" element={<Retirement />} />
               <Route path="/investments" element={<Investments />} />
               <Route path="/cashflow" element={<Cashflow />} />
+              <Route path="/whatif" element={<WhatIf />} />
               <Route path="/insights" element={<Insights />} />
               <Route path="/events" element={<Events />} />
               <Route path="/businesses" element={<Businesses />} />

@@ -712,6 +712,19 @@ export const migrations: Migration[] = [
         console.log(`Superseded pending ${row.pendingId} (${row.date} ${row.description} ${row.amount}) → completed ${row.completedId}`);
       }
     },
+  },  {
+    version: 22,
+    name: 'saved what-if scenarios',
+    up(db) {
+      db.exec(`CREATE TABLE whatif_scenarios (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        months INTEGER NOT NULL DEFAULT 6,
+        changes TEXT NOT NULL DEFAULT '[]',   -- JSON array of WhatIfChange
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+      )`);
+    },
   },
 ];
 
