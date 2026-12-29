@@ -1,9 +1,10 @@
 import type { DB } from '../db/connection.js';
-import { commitmentMatchers, cycleByKey, cycleFor, cycleStartDay, dateInCycle, daysBetween, filterTx, loadTransactions, round, spendOf, today,
+import { commitmentMatchers, settlesByCategory, cycleByKey, cycleFor, cycleStartDay, dateInCycle, daysBetween, filterTx, loadTransactions, round, spendOf, today,
   type Cycle, type TxFilter } from './common.js';
 import { inferBillingAccounts, installmentPlans, upcomingCardCharges } from './cards.js';
 import { monthIncome } from './cashflow.js';
 import { isOverdue, listPlanned, plannedCandidates, plannedSpend } from './planned.js';
+import { isDueInMonth, scheduledInterval } from './interval.js';
 
 export interface Commitment {
   id: number;
@@ -31,6 +32,8 @@ export interface Commitment {
   payingAccountId: string | null;
   /** card items: the statement date it's (or will be) charged on */
   chargeDate: string | null;
+  /** 1 = every month, 2 = every two months, etc. */
+  intervalMonths: number;
 }
 
 export interface MonthPlan {
@@ -72,6 +75,7 @@ export interface MonthPlanned {
 
 interface Row {
   id: number; name: string; kind: string; status: 'confirmed' | 'suggested'; amount: number; amount_mode: string; day_of_month: number;
+  interval_months?: number;
   bank_account_id: string | null; card_account_id: string | null; member_id: number | null; category_id: number | null;
   liability_id: number | null; start_date: string | null; end_date: string | null;
 }
@@ -105,12 +109,15 @@ export function monthPlan(db: DB, filter: TxFilter = {}, opts: { cycleKey?: stri
   const hits = new Map<number, number[]>();
   for (const r of rows) {
     const m = matchers.get(r.id);
-    const ids = m ? inCycle.filter(t => t.amount < 0 && m.matches(t.accountId, t.description)).map(t => t.id) : [];
+    const item = { category_id: r.category_id, amount: r.amount, account_id: r.card_account_id ?? r.bank_account_id };
+    const ids = m ? inCycle.filter(t => t.amount < 0
+      && ((r.category_id == null || t.categoryId == null || r.category_id === t.categoryId) && m.matches(t.accountId, t.description)
+        || settlesByCategory(item, t))).map(t => t.id) : [];
     hits.set(r.id, ids);
     for (const id of ids) byRow.set(id, [...(byRow.get(id) ?? []), r]);
   }
   const txById = new Map(inCycle.map(t => [t.id, t]));
-  const commitments: Commitment[] = rows.map((r): Commitment => {
+  const commitments: Commitment[] = rows.flatMap((r): Commitment[] => {
     const expected = round(Math.abs(r.amount));
     let actual = 0;
     for (const id of hits.get(r.id)!) {
@@ -120,6 +127,8 @@ export function monthPlan(db: DB, filter: TxFilter = {}, opts: { cycleKey?: stri
     }
     actual = round(actual);
     const dueDate = dateInCycle(cycle, r.day_of_month);
+    // a bimonthly (or slower) item stays out of this cycle unless it actually posted
+    if (!isDueInMonth(r, dueDate.slice(0, 7)) && actual === 0) return [];
     const state: Commitment['state'] = actual >= expected * 0.9 ? 'paid' : actual > 0 ? 'partial' : dueDate < asOf ? 'missing' : 'pending';
     const cat = r.category_id != null ? cats.get(r.category_id) : undefined;
     const accountId = (r.card_account_id ?? r.bank_account_id)!;
@@ -130,7 +139,7 @@ export function monthPlan(db: DB, filter: TxFilter = {}, opts: { cycleKey?: stri
       chargeDate = charged ?? cardCharges.find(c => c.cardAccountId === r.card_account_id
         && c.fixedItems.some(f => f.scheduledId === r.id && f.purchaseDate.slice(0, 7) === dueDate.slice(0, 7)))?.chargeDate ?? null;
     }
-    return {
+    return [{
       id: r.id, name: r.name, kind: r.kind, status: r.status,
       categoryId: r.category_id, categoryName: cat?.name ?? null,
       parentId: cat ? cat.parent_id ?? cat.id : null, parentName: cat ? cat.parent_name ?? cat.name : null,
@@ -140,7 +149,8 @@ export function monthPlan(db: DB, filter: TxFilter = {}, opts: { cycleKey?: stri
       estimated: r.amount_mode === 'estimated', liabilityId: r.liability_id,
       payingAccountId: r.card_account_id ? billing.get(r.card_account_id) ?? null : r.bank_account_id,
       chargeDate,
-    };
+      intervalMonths: scheduledInterval(r),
+    }];
   }).sort((a, b) => a.dueDate.localeCompare(b.dueDate) || b.expected - a.expected);
 
   const confirmed = commitments.filter(c => c.status === 'confirmed');

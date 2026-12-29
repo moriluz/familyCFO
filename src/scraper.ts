@@ -155,14 +155,19 @@ export async function scrapeAll(config: Config, db: DB = getDb(), hooks: ScrapeH
 
     try {
       // a misnamed key (e.g. userCode for username) otherwise fails deep in the login page
-      const missing = (SCRAPERS[CompanyTypes[account.companyId]]?.loginFields ?? []).filter(f => !account.credentials?.[f]);
+      // One Zero: the OTP comes from otpCodeRetriever (asked at scrape time) or a saved otpLongTermToken
+      const optionalFields = account.companyId === 'oneZero' ? new Set(['otpCodeRetriever', 'otpLongTermToken']) : new Set<string>();
+      const missing = (SCRAPERS[CompanyTypes[account.companyId]]?.loginFields ?? [])
+        .filter(f => !optionalFields.has(f) && !account.credentials?.[f]);
       if (missing.length) throw new Error(`accounts.json: ${account.companyId} needs credentials ${missing.join(', ')}`);
       const scraper = createScraper({
         companyId: CompanyTypes[account.companyId],
         startDate,
         futureMonthsToScrape: 2, // upcoming card charges and future installments
-        // per-transaction detail requests (e.g. Isracard PirteyIska_204) get rate-limited (HTTP 429) as automation
-        additionalTransactionInformation: false,
+        // per-transaction detail requests (e.g. Isracard PirteyIska_204) get rate-limited (HTTP 429) as automation,
+        // so they stay off except for Mizrahi, whose detail call returns the transfer's beneficiary name,
+        // its essence (מהות) and account into txn.memo (one extra request per row that has details)
+        additionalTransactionInformation: account.companyId === 'mizrahi',
         includeRawTransaction: true,
         verbose: true,
         combineInstallments: false,
@@ -240,7 +245,15 @@ export async function scrapeAll(config: Config, db: DB = getDb(), hooks: ScrapeH
         },
       });
 
-      const result = await scraper.scrape(account.credentials as never);
+      const credentials: Record<string, unknown> = { ...account.credentials };
+      if (account.companyId === 'oneZero' && !credentials.otpLongTermToken) {
+        const ask = hooks.requestOtp ? () => hooks.requestOtp!(account.companyId) : promptOtp;
+        credentials.otpCodeRetriever = async () => {
+          console.log(`\n📱 One Zero sent an SMS code to ${String(credentials.phoneNumber ?? '').slice(-4).padStart(4, '*')}`);
+          return ask();
+        };
+      }
+      const result = await scraper.scrape(credentials as never);
 
       if (!result.success) {
         console.error(`Failed to scrape ${account.companyId}:`, result.errorType, result.errorMessage);

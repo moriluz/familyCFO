@@ -121,7 +121,7 @@ export default function Settings() {
             <tbody>
               {rules.data!.map(r => (
                 <tr key={r.id}>
-                  <td>{r.matchType === 'exact' ? 'שווה ל' : 'מכיל'} <b>{r.pattern}</b></td>
+                  <td>{r.matchType === 'exact' ? 'שווה ל' : 'מכיל'} <b>{r.pattern}</b>{weekdayLabel(r.weekdays)}</td>
                   <td>{category(r.setCategoryId)?.name ?? '—'}</td>
                   <td>{meta.businesses.find(b => b.id === r.setBusinessId)?.name ?? '—'}{r.setBusinessSharePct && r.setBusinessSharePct !== 100 ? ` (${r.setBusinessSharePct}%)` : ''}</td>
                   <td>{meta.members.find(m => m.id === r.setMemberId)?.name ?? '—'}</td>
@@ -194,17 +194,31 @@ function Section({ id, title, subtitle, icon: Icon, color, children }: {
   );
 }
 
+const WEEKDAY_HE = ['יום ראשון', 'יום שני', 'יום שלישי', 'יום רביעי', 'יום חמישי', 'יום שישי', 'יום שבת'];
+
+function weekdayLabel(weekdays?: number[] | null): string {
+  if (!weekdays?.length) return '';
+  return ' · ' + weekdays.map(d => WEEKDAY_HE[d] ?? d).join(', ');
+}
+
 function RuleForm({ onCreate }: { onCreate: (body: Record<string, unknown>) => void }) {
   const [pattern, setPattern] = useState('');
   const [categoryId, setCategoryId] = useState<number | null>(null);
   const [memberId, setMemberId] = useState<number | null>(null);
+  const [weekdays, setWeekdays] = useState('');
   return (
     <div className="mt-4 flex flex-wrap items-end gap-2 border-t border-line-soft pt-4">
       <label className="max-sm:w-full"><span className="label">תיאור מכיל</span><input className="input w-48 max-sm:w-full" value={pattern} onChange={e => setPattern(e.target.value)} /></label>
       <label className="max-sm:min-w-0 max-sm:flex-1"><span className="label">קטגוריה</span><CategorySelect className="input w-48 max-sm:w-full" value={categoryId} onChange={setCategoryId} /></label>
       <label className="max-sm:min-w-0 max-sm:flex-1"><span className="label">שייך ל</span><MemberSelect className="input w-36 max-sm:w-full" value={memberId} emptyLabel="—" onChange={setMemberId} /></label>
+      <label className="max-sm:min-w-0 max-sm:flex-1"><span className="label">יום בשבוע</span>
+        <select className="input w-36 max-sm:w-full" value={weekdays} onChange={e => setWeekdays(e.target.value)}>
+          <option value="">כל הימים</option>
+          {WEEKDAY_HE.map((name, i) => <option key={i} value={String(i)}>{name}</option>)}
+        </select>
+      </label>
       <button className="btn max-sm:w-full" disabled={!pattern.trim() || (!categoryId && !memberId)}
-        onClick={() => { onCreate({ pattern: pattern.trim(), setCategoryId: categoryId, setMemberId: memberId }); setPattern(''); }}>
+        onClick={() => { onCreate({ pattern: pattern.trim(), setCategoryId: categoryId, setMemberId: memberId, weekdays: weekdays === '' ? undefined : [Number(weekdays)] }); setPattern(''); setWeekdays(''); }}>
         הוסף כלל
       </button>
       <span className="self-center text-xs text-zinc-500">דוגמה: ״ארומה״ → מסעדות ובתי קפה</span>

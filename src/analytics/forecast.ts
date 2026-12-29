@@ -1,22 +1,23 @@
 import type { DB } from '../db/connection.js';
 import {
   addDays, cycleFor, cycleStartDay, dayInMonth, daysBetween, getSetting, loadTransactions,
-  merchantKey, round, today, trimmedMean, type Tx,
+  merchantKey, round, settlesByCategory, today, trimmedMean, type Tx,
 } from './common.js';
 import { upcomingCardCharges, type CardCharge } from './cards.js';
 import { listScheduled, type ScheduledItem } from './scheduled.js';
+import { isDueInMonth } from './interval.js';
 import { listPlanned, plannedPayments } from './planned.js';
 
 export interface ForecastEvent {
   date: string;
   accountId: string;
   name: string;
-  kind: ScheduledItem['kind'] | 'dynamic' | 'planned';
+  kind: ScheduledItem['kind'] | 'dynamic' | 'planned' | 'scenario';
   /** signed ILS */
   amount: number;
   memberId: number | null;
   estimated: boolean;
-  source: 'scheduled' | 'card' | 'dynamic';
+  source: 'scheduled' | 'card' | 'dynamic' | 'scenario';
   /** card_charge events: the card whose purchases make up the charge */
   cardAccountId?: string | null;
 }
@@ -66,6 +67,24 @@ export interface ForecastInput {
   buffer: number;
   /** planned one-off payments from a bank account (card ones are inside cardCharges) */
   planned?: { date: string; accountId: string; name: string; amount: number; memberId: number | null }[];
+  /** what-if: extra signed amounts on a date (a new income, a one-off, a category cut landing on a card statement) */
+  extraEvents?: { date: string; accountId: string; name: string; amount: number; memberId?: number | null; estimated?: boolean }[];
+  /** what-if: change of the everyday daily spend of an account from a date on (negative = spending less) */
+  rateAdjust?: { accountId: string; from: string; perDay: number }[];
+}
+
+/** The days a scheduled item falls on after asOf, up to horizonEnd (its start/end dates and interval applied). */
+export function scheduledDates(item: ScheduledItem, asOf: string, horizonEnd: string): string[] {
+  const dates: string[] = [];
+  for (let d = new Date(`${asOf.slice(0, 7)}-01T12:00:00Z`); d.toISOString().slice(0, 10) <= horizonEnd; d.setUTCMonth(d.getUTCMonth() + 1)) {
+    const date = dayInMonth(d.getUTCFullYear(), d.getUTCMonth(), item.day_of_month);
+    if (date <= asOf || date > horizonEnd) continue;
+    if (item.start_date && date < item.start_date) continue;
+    if (item.end_date && date > item.end_date) continue;
+    if (!isDueInMonth(item, date.slice(0, 7))) continue;
+    dates.push(date);
+  }
+  return dates;
 }
 
 /** Has this scheduled item already posted in the month of `date`? (so it isn't counted twice) */
@@ -76,7 +95,10 @@ export function alreadyPosted(item: ScheduledItem, date: string, txs: Tx[]): boo
   return txs.some(t => t.accountId === item.bank_account_id
     && (t.accountKind === 'bank' ? t.processedDate : t.date).slice(0, 7) === month
     && Math.sign(t.amount) === Math.sign(item.amount)
-    && (t.merchant === pattern || t.merchant.includes(pattern)));
+    && (item.category_id == null || t.categoryId == null || item.category_id === t.categoryId)
+    && (t.merchant === pattern || t.merchant.includes(pattern))
+    || settlesByCategory({ category_id: item.category_id, amount: item.amount, account_id: item.bank_account_id }, t)
+      && (t.accountKind === 'bank' ? t.processedDate : t.date).slice(0, 7) === month);
 }
 
 /**
@@ -85,7 +107,8 @@ export function alreadyPosted(item: ScheduledItem, date: string, txs: Tx[]): boo
  * 3 months, per account.
  */
 export function dynamicDailyRate(txs: Tx[], accountId: string, scheduled: ScheduledItem[], asOf: string): number {
-  const patterns = scheduled.filter(s => s.bank_account_id === accountId).map(s => s.match_pattern ?? merchantKey(s.name));
+  const patterns = scheduled.filter(s => s.bank_account_id === accountId)
+    .map(s => ({ pattern: s.match_pattern ?? merchantKey(s.name), categoryId: s.category_id }));
   const accountOf = new Map(txs.map(t => [t.id, t.accountId]));
   // card purchases charged straight to this account (debit cards, or single immediate charges such
   // as foreign-currency purchases) — their bank rows are card_payment, so count the purchase itself
@@ -97,7 +120,8 @@ export function dynamicDailyRate(txs: Tx[], accountId: string, scheduled: Schedu
     const end = addDays(asOf, -30 * (i - 1));
     const direct = txs
       .filter(t => t.accountId === accountId && t.kind === 'expense' && t.processedDate >= start && t.processedDate < end
-        && !t.fixed && !patterns.some(p => t.merchant === p || t.merchant.includes(p)))
+        && !t.fixed && !patterns.some(p => (p.categoryId == null || t.categoryId == null || p.categoryId === t.categoryId)
+          && (t.merchant === p.pattern || t.merchant.includes(p.pattern))))
       .reduce((acc, t) => acc - t.amount, 0);
     const viaDebitCard = txs
       .filter(t => paidHere(t) && t.kind === 'expense' && t.date >= start && t.date < end)
@@ -117,11 +141,7 @@ export function projectForecast(input: ForecastInput): Omit<Forecast, 'cycle' | 
   // 1. scheduled items for every month in the horizon
   for (const item of input.scheduled) {
     if (!item.bank_account_id || item.kind === 'card_charge') continue;
-    for (let d = new Date(`${asOf.slice(0, 7)}-01T12:00:00Z`); d.toISOString().slice(0, 10) <= horizonEnd; d.setUTCMonth(d.getUTCMonth() + 1)) {
-      const date = dayInMonth(d.getUTCFullYear(), d.getUTCMonth(), item.day_of_month);
-      if (date <= asOf || date > horizonEnd) continue;
-      if (item.start_date && date < item.start_date) continue;
-      if (item.end_date && date > item.end_date) continue;
+    for (const date of scheduledDates(item, asOf, horizonEnd)) {
       if (alreadyPosted(item, date, txs)) continue;
       events.push({ date, accountId: item.bank_account_id, name: item.name, kind: item.kind, amount: item.amount,
         memberId: item.member_id, estimated: item.amount_mode === 'estimated', source: 'scheduled' });
@@ -134,6 +154,13 @@ export function projectForecast(input: ForecastInput): Omit<Forecast, 'cycle' | 
     if (date > horizonEnd) continue;
     events.push({ date, accountId: p.accountId, name: p.name, kind: 'planned', amount: -Math.abs(p.amount),
       memberId: p.memberId, estimated: false, source: 'scheduled' });
+  }
+
+  // 1c. what-if additions
+  for (const e of input.extraEvents ?? []) {
+    if (e.date <= asOf || e.date > horizonEnd) continue;
+    events.push({ date: e.date, accountId: e.accountId, name: e.name, kind: 'scenario', amount: e.amount,
+      memberId: e.memberId ?? null, estimated: e.estimated ?? false, source: 'scenario' });
   }
 
   // 2. card charges: known future statements, then the scheduled estimate for later months
@@ -157,6 +184,7 @@ export function projectForecast(input: ForecastInput): Omit<Forecast, 'cycle' | 
     for (let d = new Date(`${asOf.slice(0, 7)}-01T12:00:00Z`); d.toISOString().slice(0, 10) <= horizonEnd; d.setUTCMonth(d.getUTCMonth() + 1)) {
       const date = dayInMonth(d.getUTCFullYear(), d.getUTCMonth(), item.day_of_month);
       if (date <= asOf || date > horizonEnd || cardMonths.has(`${item.card_account_id}|${date.slice(0, 7)}`)) continue;
+      if (!isDueInMonth(item, date.slice(0, 7))) continue;
       // a statement for this card already charged this month
       if (txs.some(t => t.accountId === item.card_account_id && t.processedDate.slice(0, 7) === date.slice(0, 7) && t.processedDate <= asOf)) continue;
       events.push({ date, accountId: item.bank_account_id!, name: item.name, kind: 'card_charge', amount: item.amount,
@@ -167,6 +195,9 @@ export function projectForecast(input: ForecastInput): Omit<Forecast, 'cycle' | 
   // 3. daily projection per account
   const accounts: AccountForecast[] = input.accounts.map(acc => {
     const rate = dynamicDailyRate(txs, acc.id, input.scheduled, asOf);
+    const adjust = (input.rateAdjust ?? []).filter(r => r.accountId === acc.id);
+    const rateOn = (date: string) => Math.max(0, rate + adjust.filter(r => date >= r.from).reduce((s, r) => s + r.perDay, 0));
+    let dynamicTotal = 0;
     const byDate = new Map<string, ForecastEvent[]>();
     for (const e of events.filter(e => e.accountId === acc.id)) byDate.set(e.date, [...(byDate.get(e.date) ?? []), e]);
 
@@ -179,14 +210,16 @@ export function projectForecast(input: ForecastInput): Omit<Forecast, 'cycle' | 
         low += e.estimated ? (e.amount < 0 ? e.amount * 1.1 : e.amount * 0.9) : e.amount;
         high += e.estimated ? (e.amount < 0 ? e.amount * 0.9 : e.amount * 1.05) : e.amount;
       }
-      expected -= rate;
-      low -= rate * 1.3;
-      high -= rate * 0.7;
+      const r = rateOn(date);
+      dynamicTotal += r;
+      expected -= r;
+      low -= r * 1.3;
+      high -= r * 0.7;
       points.push({ date, expected: round(expected), low: round(low), high: round(high) });
     }
-    if (rate > 0) {
+    if (dynamicTotal > 0) {
       events.push({ date: horizonEnd, accountId: acc.id, name: 'הוצאות שוטפות (הערכה)', kind: 'dynamic',
-        amount: -round(rate * daysBetween(asOf, horizonEnd)), memberId: acc.owner_member_id, estimated: true, source: 'dynamic' });
+        amount: -round(dynamicTotal), memberId: acc.owner_member_id, estimated: true, source: 'dynamic' });
     }
     const lowestPoint = points.reduce((m, p) => (p.expected < m.expected ? p : m), points[0]);
     const inPeriod = points.filter(p => p.date <= cycleEnd);
@@ -272,7 +305,10 @@ export function bankBalances(db: DB, all = false): BankBalance[] {
   `).all() as BankBalance[];
 }
 
-export function buildForecast(db: DB, opts: { asOf?: string; horizonDays?: number; memberId?: number } = {}): Forecast {
+export interface ForecastOptions { asOf?: string; horizonDays?: number; memberId?: number }
+
+/** Everything projectForecast needs, loaded from the database (what-if scenarios change it before projecting). */
+export function forecastInput(db: DB, opts: ForecastOptions = {}): { input: ForecastInput; cycle: Forecast['cycle']; period: Forecast['period'] } {
   const asOf = opts.asOf ?? today();
   const startDay = cycleStartDay(db);
   const cycle = cycleFor(asOf, startDay);
@@ -282,7 +318,7 @@ export function buildForecast(db: DB, opts: { asOf?: string; horizonDays?: numbe
   let accounts = bankBalances(db);
   if (opts.memberId != null) accounts = accounts.filter(a => a.owner_member_id === opts.memberId);
 
-  const result = projectForecast({
+  const input: ForecastInput = {
     asOf, horizonEnd, cycleEnd: period.end, accounts,
     scheduled: listScheduled(db),
     cardCharges: upcomingCardCharges(db, txs, asOf),
@@ -291,8 +327,13 @@ export function buildForecast(db: DB, opts: { asOf?: string; horizonDays?: numbe
       .map(p => ({ date: p.date, accountId: p.accountId, amount: p.amount, memberId: i.memberId,
         name: i.installments > 1 ? `${i.description} (${p.n}/${i.installments})` : i.description }))),
     buffer: Number(getSetting(db, 'balance_buffer', '2000')),
-  });
-  return { ...result, cycle, period };
+  };
+  return { input, cycle, period };
+}
+
+export function buildForecast(db: DB, opts: ForecastOptions = {}): Forecast {
+  const { input, cycle, period } = forecastInput(db, opts);
+  return { ...projectForecast(input), cycle, period };
 }
 
 /** The month to plan: the current cycle — or, in its last days, the next one (nothing is left to plan in 0–4 days). */

@@ -37,7 +37,7 @@ export default function Fixed() {
   const qc = useQueryClient();
   const [cycleKey, setCycleKey] = useState<string | null>(null);
   const [view, setView] = useState<'accounts' | 'categories'>('accounts');
-  const [adding, setAdding] = useState<{ name: string; amount: number; day: number; accountId: string | null; categoryId: number | null; matchPattern: string; memberId: number | null } | null>(null);
+  const [adding, setAdding] = useState<{ name: string; amount: number; day: number; intervalMonths: number; accountId: string | null; categoryId: number | null; matchPattern: string; memberId: number | null } | null>(null);
   const query = { ...params, cycle: cycleKey ?? undefined };
   const { data, isLoading, error } = useQuery({ queryKey: ['month-plan', query], queryFn: () => api.get<MonthPlan>(`/month-plan${qs(query)}`) });
   const { meta } = useLookups();
@@ -149,7 +149,7 @@ export default function Fixed() {
         <div className="card mt-4 border-amber-200 bg-amber-50/30 dark:border-amber-800/60 dark:bg-amber-950/10">
           <SectionTitle icon={Sparkles} color="var(--chart-3)"
             action={<button className="btn btn-primary" onClick={() => suggested.forEach(c => patch.mutate({ id: c.id, body: { status: 'confirmed' } }))}>הוסף הכל</button>}>
-            <span>זיהינו {suggested.length} חיובים שחוזרים כל חודש — להוסיף לקבועות?</span>
+            <span>זיהינו {suggested.length} חיובים שחוזרים — להוסיף לקבועות?</span>
           </SectionTitle>
           <div className="stagger divide-y divide-line-soft">
             {suggested.map((c, i) => {
@@ -160,7 +160,7 @@ export default function Fixed() {
                   <span className="icon-tile h-8 w-8 rounded-lg [&_svg]:h-4 [&_svg]:w-4" style={{ ['--tile' as string]: 'var(--chart-3)' }}><Icon /></span>
                   <div className="min-w-0">
                   <div className="font-medium">{c.name}</div>
-                  <div className="text-xs text-muted-foreground">{groupOf(c)} · {accountName(c.accountId)} · בסביבות ה-{c.day} בחודש</div>
+                  <div className="text-xs text-muted-foreground">{groupOf(c)} · {accountName(c.accountId)} · {(c.intervalMonths ?? 1) > 1 ? `אחת לחודשיים · בסביבות ה-${c.day}` : `בסביבות ה-${c.day} בחודש`}</div>
                   </div>
                 </div>
                 <div className="flex items-center gap-2 max-sm:w-full">
@@ -182,7 +182,7 @@ export default function Fixed() {
               { value: 'accounts', label: 'לפי חשבון וכרטיס', icon: Wallet },
               { value: 'categories', label: 'לפי קטגוריה', icon: PieChart },
             ]} />
-            <button className="btn" onClick={() => setAdding({ name: '', amount: 0, day: 1, accountId: null, categoryId: null, matchPattern: '', memberId: filters.memberId ?? null })}>+ הוסף הוצאה קבועה</button>
+            <button className="btn" onClick={() => setAdding({ name: '', amount: 0, day: 1, intervalMonths: 1, accountId: null, categoryId: null, matchPattern: '', memberId: filters.memberId ?? null })}>+ הוסף הוצאה קבועה</button>
           </div>
         }>
           <span>ההוצאות הקבועות שלנו</span>
@@ -215,7 +215,7 @@ export default function Fixed() {
                       {c.liabilityId && <div><Link className="text-brand-600 hover:underline" to="/loans">מההלוואות</Link></div>}
                     </td>
                     <td><MemberBadge id={c.memberId} /></td>
-                    <td className="whitespace-nowrap text-sm">{day(c.dueDate)}</td>
+                    <td className="whitespace-nowrap text-sm">{day(c.dueDate)}{(c.intervalMonths ?? 1) > 1 ? ' · אחת לחודשיים' : ''}</td>
                     <td className="text-end">
                       <input className="input num w-24 py-1 text-end" type="number" defaultValue={c.expected} key={`${c.id}-${c.expected}`}
                         onBlur={e => Number(e.target.value) !== c.expected && patch.mutate({ id: c.id, body: { amount: -Math.abs(Number(e.target.value)), amountMode: 'fixed' } })} />
@@ -283,15 +283,21 @@ export default function Fixed() {
           <button className="btn btn-primary" disabled={!adding.name.trim() || !adding.amount || !adding.accountId || create.isPending}
             onClick={() => create.mutate({
               name: adding.name.trim(), kind: 'fixed_expense', amount: -Math.abs(adding.amount), amountMode: 'fixed', dayOfMonth: adding.day,
+              intervalMonths: adding.intervalMonths, startDate: adding.intervalMonths > 1 ? todayIso() : null,
               bankAccountId: isCard(adding.accountId) ? null : adding.accountId, cardAccountId: isCard(adding.accountId) ? adding.accountId : null,
               categoryId: adding.categoryId, memberId: adding.memberId, matchPattern: adding.matchPattern.trim() || null, status: 'confirmed',
             })}>הוסף</button>
         </>}>
           <Field label="שם"><input className="input" autoFocus value={adding.name} onChange={e => setAdding({ ...adding, name: e.target.value })} placeholder="גן — גני השקד" /></Field>
           <div className="grid grid-cols-2 gap-3">
-            <Field label="סכום חודשי"><input className="input num" type="number" value={adding.amount || ''} onChange={e => setAdding({ ...adding, amount: Number(e.target.value) })} /></Field>
+            <Field label="סכום לכל חיוב"><input className="input num" type="number" value={adding.amount || ''} onChange={e => setAdding({ ...adding, amount: Number(e.target.value) })} /></Field>
             <Field label="יום בחודש"><input className="input num" type="number" min={1} max={31} value={adding.day} onChange={e => setAdding({ ...adding, day: Number(e.target.value) })} /></Field>
           </div>
+          <Field label="תדירות">
+            <Picker className="input" value={String(adding.intervalMonths)} searchable={false}
+              options={[{ value: '1', label: 'כל חודש' }, { value: '2', label: 'אחת לחודשיים' }]}
+              onChange={v => v && setAdding({ ...adding, intervalMonths: Number(v) })} />
+          </Field>
           <Field label="משולם מ-"><AccountSelect value={adding.accountId} onChange={accountId => setAdding({ ...adding, accountId })} emptyLabel="בחר חשבון בנק או כרטיס" /></Field>
           <Field label="שייך ל"><MemberSelect value={adding.memberId} emptyLabel="לפי בעל החשבון" onChange={memberId => setAdding({ ...adding, memberId })} /></Field>
           <Field label="קטגוריה"><CategorySelect value={adding.categoryId} onChange={categoryId => setAdding({ ...adding, categoryId })} /></Field>

@@ -1,6 +1,7 @@
 import type { DB } from '../db/connection.js';
 import { categorize } from '../categorizer.js';
 import { merchantKey } from '../analytics/common.js';
+import { weekdayInIsrael } from './normalize.js';
 
 // JS `\b` only knows ASCII word characters, so Hebrew words need an explicit end-of-word lookahead
 const WORD_END = `(?=$|[\\s\\-–'"״׳])`;
@@ -28,12 +29,19 @@ export interface Rule {
   set_kind: string | null;
   set_tag_ids: string | null;
   priority: number;
+  /** JSON array of 0–6 (Sun=0), or already-parsed numbers. Matched against the purchase date in Asia/Jerusalem. */
+  weekdays: string | number[] | null;
+  /** If the description or merchant key contains this (case-insensitive; `|` separates alternatives), the rule does not match. */
+  exclude_pattern: string | null;
+  /** `debit` = charged_amount < 0 (purchases); `credit` = charged_amount > 0 (refunds/income). */
+  charge_direction: 'debit' | 'credit' | null;
 }
 
 interface TxRow {
   id: number;
   account_id: string;
   description: string;
+  date: string;
   charged_amount: number;
   source_category: string | null;
   category_id: number | null;
@@ -41,7 +49,45 @@ interface TxRow {
   kind_source: string | null;
 }
 
-export function ruleMatches(rule: Rule, tx: Pick<TxRow, 'description' | 'account_id' | 'charged_amount'>): boolean {
+const WEEKDAY_ALIASES: Record<string, number> = {
+  sunday: 0, sun: 0, '0': 0,
+  monday: 1, mon: 1, '1': 1,
+  tuesday: 2, tue: 2, '2': 2,
+  wednesday: 3, wed: 3, '3': 3,
+  thursday: 4, thu: 4, '4': 4,
+  friday: 5, fri: 5, '5': 5,
+  saturday: 6, sat: 6, '6': 6,
+};
+
+/** Parse a rule's weekdays field into 0–6 (Sun=0). Accepts JSON, an array, or names like "friday". */
+export function parseWeekdays(value: unknown): number[] | null {
+  if (value == null || value === '') return null;
+  let raw: unknown = value;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    try { raw = JSON.parse(trimmed); }
+    catch { raw = trimmed.includes(',') ? trimmed.split(',') : [trimmed]; }
+  }
+  const arr = Array.isArray(raw) ? raw : [raw];
+  const days: number[] = [];
+  for (const item of arr) {
+    const key = String(item).trim().toLowerCase();
+    if (!key) continue;
+    const day = WEEKDAY_ALIASES[key];
+    if (day == null) return null;
+    if (!days.includes(day)) days.push(day);
+  }
+  return days.length ? days : null;
+}
+
+function textMatches(pattern: string, desc: string, key: string, exact: boolean): boolean {
+  const p = pattern.trim().toLowerCase();
+  if (!p) return false;
+  return exact ? desc === p || key === p : desc.includes(p) || key.includes(p);
+}
+
+export function ruleMatches(rule: Rule, tx: Pick<TxRow, 'description' | 'account_id' | 'charged_amount' | 'date'>): boolean {
   const desc = tx.description.trim().toLowerCase();
   const pattern = rule.pattern.trim().toLowerCase();
   // patterns saved from "apply to similar" are merchant keys (no punctuation or codes), so compare both forms
@@ -51,6 +97,15 @@ export function ruleMatches(rule: Rule, tx: Pick<TxRow, 'description' | 'account
   const amount = Math.abs(tx.charged_amount);
   if (rule.min_amount != null && amount < rule.min_amount) return false;
   if (rule.max_amount != null && amount > rule.max_amount) return false;
+  if (rule.charge_direction === 'debit' && !(tx.charged_amount < 0)) return false;
+  if (rule.charge_direction === 'credit' && !(tx.charged_amount > 0)) return false;
+  const weekdays = parseWeekdays(rule.weekdays);
+  if (weekdays && !weekdays.includes(weekdayInIsrael(tx.date))) return false;
+  if (rule.exclude_pattern) {
+    for (const part of rule.exclude_pattern.split('|')) {
+      if (textMatches(part, desc, key, false)) return false;
+    }
+  }
   return true;
 }
 
@@ -111,14 +166,15 @@ export function getOrCreateCategory(db: DB, name: string): number {
  * own category (when it matches a known category) → the external categorization API.
  */
 export async function categorizeTransactions(db: DB, txIds: number[], apiUrl?: string): Promise<void> {
-  applyRules(db, txIds);
+  const rules = loadRules(db);
+  applyRules(db, txIds, rules);
 
+  // same description, but skip a hit that came from a rule (day-of-week, amount, …) that does not match this row
   const cache = db.prepare(`
-    SELECT category_id FROM transactions
+    SELECT id, category_id, category_source, description, account_id, charged_amount, date FROM transactions
     WHERE description = ? AND category_id IS NOT NULL AND id != ?
     ORDER BY CASE category_source WHEN 'manual' THEN 0 WHEN 'rule' THEN 1 ELSE 2 END, id DESC
-    LIMIT 1
-  `).pluck();
+  `);
   const set = db.prepare(`UPDATE transactions SET category_id = ?, category_source = ? WHERE id = ?`);
   const apiCache = new Map<string, number | null>();
 
@@ -126,8 +182,12 @@ export async function categorizeTransactions(db: DB, txIds: number[], apiUrl?: s
     const tx = db.prepare(`SELECT * FROM transactions WHERE id = ?`).get(id) as TxRow | undefined;
     if (!tx || tx.category_id != null) continue;
 
-    const cached = cache.get(tx.description, tx.id) as number | undefined;
-    if (cached) { set.run(cached, 'cache', tx.id); continue; }
+    const hits = cache.all(tx.description, tx.id) as (TxRow & { category_id: number })[];
+    const cached = hits.find(row => {
+      const cachedRule = rules.find(r => ruleMatches(r, row));
+      return !cachedRule || ruleMatches(cachedRule, tx);
+    });
+    if (cached) { set.run(cached.category_id, 'cache', tx.id); continue; }
 
     const fromScraper = tx.source_category ? findCategory(db, tx.source_category) : undefined;
     if (fromScraper) { set.run(fromScraper, 'scraper', tx.id); continue; }

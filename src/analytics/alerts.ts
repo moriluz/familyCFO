@@ -34,6 +34,13 @@ export function findDuplicateCharges(txs: Tx[], since: string): [Tx, Tx][] {
   return pairs;
 }
 
+/** Pending card rows that never turned into a completed row (a different amount, so no match) after this many days. */
+export const STALE_PENDING_DAYS = 7;
+
+export function findStalePending(txs: Tx[], asOf: string): Tx[] {
+  return txs.filter(t => t.status === 'pending' && t.amount !== 0 && daysBetween(t.date, asOf) >= STALE_PENDING_DAYS);
+}
+
 /** Expenses far above what this merchant usually costs (median + 3×MAD, at least 1.5×). */
 export function findAnomalies(txs: Tx[], since: string): { tx: Tx; typical: number }[] {
   const history = new Map<string, number[]>();
@@ -68,6 +75,15 @@ export function generateAlerts(db: DB, asOf = today()): AlertDraft[] {
       title: level === 100 ? `חריגה מתקציב ${b.categoryName}` : `${b.pct}% מתקציב ${b.categoryName}`,
       message: `הוצאו ${ils(b.spent)} מתוך ${ils(b.budget)}. תחזית לסוף החודש: ${ils(b.projected)}.`,
       data: b,
+    });
+  }
+
+  for (const t of findStalePending(txs, asOf)) {
+    drafts.push({
+      type: 'stale_pending', severity: 'warning', dedupeKey: `stalepending:${t.id}`,
+      title: `חיוב ממתין שלא הושלם: ${t.description}`,
+      message: `${ils(t.amount)} מ-${t.date} עדיין "ממתין" אחרי ${daysBetween(t.date, asOf)} ימים, ואין שורה שהושלמה באותו סכום. ייתכן שהוחלף בחיוב אחר (סכום שונה) ונספר פעמיים — כדאי לבדוק, ואם כך להחריג אותו.`,
+      txnIds: [t.id],
     });
   }
 

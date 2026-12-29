@@ -1,5 +1,8 @@
 import type { DB } from '../db/connection.js';
 import { addDays, loadTransactions, median, merchantKey, round, today, type Tx } from './common.js';
+import { inferIntervalMonths } from './interval.js';
+export { inferIntervalMonths, isDueInMonth, scheduledInterval, monthsBetween } from './interval.js';
+
 import { inferBillingAccounts } from './cards.js';
 
 export interface ScheduledItem {
@@ -18,6 +21,8 @@ export interface ScheduledItem {
   start_date: string | null;
   end_date: string | null;
   status: 'suggested' | 'confirmed' | 'dismissed';
+  /** 1 = every month (default), 2 = every two months, etc. */
+  interval_months?: number;
 }
 
 export function listScheduled(db: DB, includeDismissed = false): ScheduledItem[] {
@@ -38,17 +43,19 @@ export function suggestScheduledItems(db: DB): number {
     SELECT s.*, a.kind AS account_kind FROM recurring_series s JOIN accounts a ON a.id = s.account_id
     WHERE s.active = 1 AND a.kind = 'bank' AND a.is_savings = 0 AND COALESCE(a.currency, 'ILS') = 'ILS'
   `).all() as { merchant_key: string; account_id: string; kind: string; typical_amount: number;
-    typical_day: number; category_id: number | null; }[];
+    typical_day: number; category_id: number | null; cadence: string; last_date: string | null; }[];
 
   const upsert = db.prepare(`
-    INSERT INTO scheduled_items (name, kind, amount, amount_mode, day_of_month, bank_account_id,
-      member_id, category_id, match_pattern, card_account_id, status)
-    VALUES (@name, @kind, @amount, @amountMode, @day, @bankAccountId, @memberId, @categoryId,
-      @matchPattern, @cardAccountId, 'suggested')
+    INSERT INTO scheduled_items (name, kind, amount, amount_mode, day_of_month, interval_months, bank_account_id,
+      member_id, category_id, match_pattern, card_account_id, start_date, status)
+    VALUES (@name, @kind, @amount, @amountMode, @day, @intervalMonths, @bankAccountId, @memberId, @categoryId,
+      @matchPattern, @cardAccountId, @startDate, 'suggested')
     ON CONFLICT(kind, name, bank_account_id) DO UPDATE SET
       -- keep following history until the user types an amount (which sets amount_mode = 'fixed')
       amount = CASE WHEN scheduled_items.status = 'suggested' OR scheduled_items.amount_mode = 'estimated' THEN excluded.amount ELSE scheduled_items.amount END,
-      day_of_month = CASE WHEN scheduled_items.status = 'suggested' OR scheduled_items.amount_mode = 'estimated' THEN excluded.day_of_month ELSE scheduled_items.day_of_month END
+      day_of_month = CASE WHEN scheduled_items.status = 'suggested' OR scheduled_items.amount_mode = 'estimated' THEN excluded.day_of_month ELSE scheduled_items.day_of_month END,
+      interval_months = CASE WHEN scheduled_items.status = 'suggested' OR scheduled_items.amount_mode = 'estimated' THEN excluded.interval_months ELSE scheduled_items.interval_months END,
+      start_date = CASE WHEN scheduled_items.status = 'suggested' OR scheduled_items.amount_mode = 'estimated' THEN excluded.start_date ELSE scheduled_items.start_date END
   `);
 
   let count = 0;
@@ -63,7 +70,18 @@ export function suggestScheduledItems(db: DB): number {
     // savings deposits and foreign-currency accounts aren't part of the day-to-day cash flow
     db.prepare(`DELETE FROM scheduled_items WHERE status = 'suggested' AND bank_account_id IN
       (SELECT id FROM accounts WHERE is_savings = 1 OR COALESCE(currency, 'ILS') != 'ILS')`).run();
+    // items the user already owns (confirmed, renamed or dismissed) that cover a series: a rename
+    // changes the item's name, so without this the next run would suggest the same debit again
+    const owned = db.prepare(`SELECT name, bank_account_id, match_pattern FROM scheduled_items
+      WHERE match_pattern IS NOT NULL AND kind != 'card_charge'`).all() as { name: string; bank_account_id: string | null; match_pattern: string }[];
+    const coveredByOther = (accountId: string, key: string, name: string) => owned.some(o => {
+      if (o.bank_account_id !== accountId || o.name === name) return false;
+      const p = merchantKey(o.match_pattern);
+      return p !== '' && (p === key || key.includes(p) || p.includes(key));
+    });
     for (const s of series) {
+      const suggestedName = txs.find(t => t.accountId === s.account_id && t.merchant === s.merchant_key)?.description ?? s.merchant_key;
+      if (coveredByOther(s.account_id, s.merchant_key, suggestedName)) continue;
       const kind = s.kind === 'salary' || s.kind === 'income' ? 'income'
         : s.kind === 'loan' ? (/משכנת|mortgage/i.test(s.merchant_key) ? 'mortgage' : 'loan')
         : 'fixed_expense';
@@ -74,11 +92,13 @@ export function suggestScheduledItems(db: DB): number {
         amount: kind === 'income' ? s.typical_amount : -s.typical_amount,
         amountMode: s.kind === 'subscription' ? 'fixed' : 'estimated',
         day: Math.min(31, Math.max(1, s.typical_day || 1)),
+        intervalMonths: s.cadence === 'bimonthly' ? 2 : 1,
         bankAccountId: s.account_id,
         memberId: owner.get(s.account_id) ?? null,
         categoryId: s.category_id,
         matchPattern: s.merchant_key,
         cardAccountId: null,
+        startDate: s.last_date,
       });
       count++;
     }
@@ -92,8 +112,8 @@ export function suggestScheduledItems(db: DB): number {
         { kind: 'income', amount: t.amount, account: t.to, pattern: t.toMerchant },
       ]) {
         upsert.run({ name, kind: side.kind, amount: side.amount, amountMode: 'estimated', day: t.day,
-          bankAccountId: side.account, memberId: owner.get(side.account) ?? null, categoryId: null,
-          matchPattern: side.pattern, cardAccountId: null });
+          intervalMonths: 1, bankAccountId: side.account, memberId: owner.get(side.account) ?? null, categoryId: null,
+          matchPattern: side.pattern, cardAccountId: null, startDate: null });
         count++;
       }
     }
@@ -109,11 +129,13 @@ export function suggestScheduledItems(db: DB): number {
         amount: -typical.amount,
         amountMode: 'estimated',
         day: typical.day,
+        intervalMonths: 1,
         bankAccountId: billing.get(card.id) ?? null,
         memberId: owner.get(card.id) ?? null,
         categoryId: null,
         matchPattern: null,
         cardAccountId: card.id,
+        startDate: null,
       });
       count++;
     }
@@ -139,16 +161,18 @@ export function suggestCardCommitments(db: DB, txs: Tx[], asOf = today()): numbe
     groups.set(key, [...(groups.get(key) ?? []), t]);
   }
   const existing = db.prepare(`SELECT id, status, amount_mode FROM scheduled_items WHERE card_account_id = ? AND match_pattern = ? AND kind != 'card_charge'`);
-  const insert = db.prepare(`INSERT INTO scheduled_items (name, kind, amount, amount_mode, day_of_month, bank_account_id, member_id,
-    category_id, match_pattern, card_account_id, status) VALUES (?, 'fixed_expense', ?, 'estimated', ?, NULL, ?, ?, ?, ?, 'suggested')`);
-  const update = db.prepare(`UPDATE scheduled_items SET amount = ?, day_of_month = ? WHERE id = ?`);
+  const insert = db.prepare(`INSERT INTO scheduled_items (name, kind, amount, amount_mode, day_of_month, interval_months, bank_account_id, member_id,
+    category_id, match_pattern, card_account_id, start_date, status) VALUES (?, 'fixed_expense', ?, 'estimated', ?, ?, NULL, ?, ?, ?, ?, ?, 'suggested')`);
+  const update = db.prepare(`UPDATE scheduled_items SET amount = ?, day_of_month = ?, interval_months = ?, start_date = ? WHERE id = ?`);
   const rename = db.prepare(`UPDATE scheduled_items SET name = ? WHERE id = ?`);
   let count = 0;
   for (const rows of groups.values()) {
     const byMonth = new Map<string, number>();
     for (const t of rows) byMonth.set(t.date.slice(0, 7), (byMonth.get(t.date.slice(0, 7)) ?? 0) - t.amount);
     const last = rows.reduce((m, t) => (t.date > m ? t.date : m), '');
-    if (byMonth.size < 2 || last < addDays(asOf, -62)) continue;
+    const interval = inferIntervalMonths(rows.map(t => t.date));
+    // a bimonthly bill may last have been seen ~60 days ago
+    if (byMonth.size < 2 || last < addDays(asOf, interval >= 2 ? -80 : -62)) continue;
     const amount = -round(median([...byMonth.values()]));
     const day = Math.min(28, Math.max(1, Math.round(median(rows.map(t => Number(t.date.slice(8, 10)))))));
     const sample = rows[rows.length - 1];
@@ -156,11 +180,11 @@ export function suggestCardCommitments(db: DB, txs: Tx[], asOf = today()): numbe
     const name = /\d/.test(sample.description) && /^[\x00-\x7f]+$/.test(sample.merchant) ? sample.merchant.toUpperCase() : sample.description.trim();
     const cur = existing.get(sample.accountId, sample.merchant) as { id: number; status: string; amount_mode: string } | undefined;
     if (cur) {
-      if (cur.status === 'suggested' || cur.amount_mode === 'estimated') update.run(amount, day, cur.id);
+      if (cur.status === 'suggested' || cur.amount_mode === 'estimated') update.run(amount, day, interval, last, cur.id);
       if (cur.status === 'suggested') rename.run(name, cur.id);
       continue;
     }
-    insert.run(name, amount, day, sample.memberId, sample.categoryId, sample.merchant, sample.accountId);
+    insert.run(name, amount, day, interval, sample.memberId, sample.categoryId, sample.merchant, sample.accountId, last);
     count++;
   }
   return count;
@@ -248,7 +272,7 @@ export function recurringTransfers(txs: Tx[], asOf = new Date().toISOString().sl
  * (e.g. Hapoalim "ויזה" with the card's last 4 digits as reference); otherwise the card's own
  * rows grouped by charge date.
  */
-function cardChargeProfile(txs: Tx[], cardId: string): { amount: number; day: number } | null {
+function cardChargeProfile(txs: Tx[], cardId: string, asOf = today()): { amount: number; day: number } | null {
   const suffix = cardId.split(':')[1]?.slice(-4);
   const bills = txs
     .filter(t => t.accountKind === 'bank' && t.kind === 'card_payment' && t.matchedTxnId == null && -t.amount >= 1000
@@ -267,9 +291,17 @@ function cardChargeProfile(txs: Tx[], cardId: string): { amount: number; day: nu
     const cur = byDate.get(t.processedDate) ?? { amount: 0, count: 0 };
     byDate.set(t.processedDate, { amount: cur.amount - t.amount, count: cur.count + 1 });
   }
-  // a statement charges many purchases on one date; single rows are purchases without a charge date
-  const statements = [...byDate.entries()].filter(([, s]) => s.amount > 0 && s.count >= 3)
-    .sort(([a], [b]) => a.localeCompare(b)).slice(-3);
+  // a statement charges many purchases on one date; single rows are purchases without a charge date.
+  // Only statements already charged: a future one holds just what the card reported so far (installments, a few purchases)
+  // the main statement of each month: a few rows charged on another day (immediate charges) aren't a statement
+  const byMonth = new Map<string, [string, { amount: number; count: number }]>();
+  for (const entry of byDate) {
+    const [date, st] = entry;
+    if (date > asOf || st.amount <= 0 || st.count < 3) continue;
+    const cur = byMonth.get(date.slice(0, 7));
+    if (!cur || st.amount > cur[1].amount) byMonth.set(date.slice(0, 7), entry);
+  }
+  const statements = [...byMonth.values()].sort(([a], [b]) => a.localeCompare(b)).slice(-3);
   if (!statements.length) return null;
   const amounts = statements.map(([, s]) => s.amount).sort((a, b) => a - b);
   const days = statements.map(([d]) => Number(d.slice(8, 10))).sort((a, b) => a - b);

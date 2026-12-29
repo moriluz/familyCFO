@@ -40,7 +40,7 @@ registerCrud(app, db, {
 registerCrud(app, db, { table: 'liability_snapshots', path: 'liability-snapshots', columns: ['liabilityId', 'date', 'balance'], orderBy: 'date DESC' });
 registerCrud(app, db, {
   table: 'scheduled_items', path: 'scheduled', orderBy: 'day_of_month, name',
-  columns: ['name', 'kind', 'amount', 'amountMode', 'dayOfMonth', 'bankAccountId', 'memberId', 'categoryId', 'matchPattern',
+  columns: ['name', 'kind', 'amount', 'amountMode', 'dayOfMonth', 'intervalMonths', 'bankAccountId', 'memberId', 'categoryId', 'matchPattern',
     'liabilityId', 'cardAccountId', 'startDate', 'endDate', 'status'],
 });
 

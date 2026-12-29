@@ -1,4 +1,6 @@
 import type Database from 'better-sqlite3';
+import { supersedePendingDuplicates } from '../ingest/pending.js';
+import { supersedeBankDuplicates } from '../ingest/bankDuplicates.js';
 
 export interface Migration {
   version: number;
@@ -666,6 +668,64 @@ export const migrations: Migration[] = [
       db.exec(`ALTER TABLE expected_inflows ADD COLUMN member_id INTEGER REFERENCES members(id)`); // null = the household
     },
   },
+  {
+    version: 18,
+    name: 'category rules: weekday, exclude pattern, charge direction',
+    up(db) {
+      // weekdays: JSON array of 0–6 (Sun=0), matched on the purchase date in Asia/Jerusalem
+      db.exec(`ALTER TABLE category_rules ADD COLUMN weekdays TEXT`);
+      db.exec(`ALTER TABLE category_rules ADD COLUMN exclude_pattern TEXT`);
+      db.exec(`ALTER TABLE category_rules ADD COLUMN charge_direction TEXT`); // 'debit' | 'credit'
+    },
+  },
+  {
+    version: 19,
+    name: 'scheduled items: every-N-months interval',
+    up(db) {
+      // 1 = monthly (existing behaviour), 2 = every two months (e.g. municipal arnona)
+      db.exec(`ALTER TABLE scheduled_items ADD COLUMN interval_months INTEGER NOT NULL DEFAULT 1`);
+    },
+  },
+  {
+    version: 20,
+    name: 'supersede pending card charges when the completed row has a shifted date',
+    up(db) {
+      const merged = supersedePendingDuplicates(db);
+      if (merged.length) {
+        console.log(`Superseded ${merged.length} pending card charge(s) that had a completed counterpart:`);
+        for (const row of merged) {
+          console.log(`  pending ${row.pendingId} (${row.date} ${row.description} ${row.amount}) → completed ${row.completedId}`);
+        }
+      }
+    },
+  },
+  {
+    version: 21,
+    name: 'merge bank rows the bank re-described / re-numbered / re-dated, and pending card rows a few agorot off',
+    up(db) {
+      const banks = supersedeBankDuplicates(db);
+      for (const row of banks) {
+        console.log(`Merged bank duplicate ${row.removedId} (${row.date} ${row.description} ${row.amount}) into ${row.keptId}`);
+      }
+      // pending rows now match a completed row whose amount differs by up to ₪0.5 (e.g. 149.93 → 150)
+      for (const row of supersedePendingDuplicates(db)) {
+        console.log(`Superseded pending ${row.pendingId} (${row.date} ${row.description} ${row.amount}) → completed ${row.completedId}`);
+      }
+    },
+  },  {
+    version: 22,
+    name: 'saved what-if scenarios',
+    up(db) {
+      db.exec(`CREATE TABLE whatif_scenarios (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        months INTEGER NOT NULL DEFAULT 6,
+        changes TEXT NOT NULL DEFAULT '[]',   -- JSON array of WhatIfChange
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+      )`);
+    },
+  },
 ];
 
 type CategoryKind = 'expense' | 'income' | 'transfer' | 'card_payment' | 'savings';
@@ -686,7 +746,7 @@ const DEFAULT_CATEGORIES: [string, CategoryKind, number, number, [string, number
   ['חשבונות', 'expense', 1, 0, [['אינטרנט', 1, 0], ['ארנונה', 1, 0], ['גז', 1, 0], ['ועד בית', 1, 0], ['חשמל', 1, 0], ['טלויזיה ובידור', 1, 0], ['מים', 1, 0], ['סלולר', 1, 0]]],
   ['חשמל ואלקטרוניקה', 'expense', 0, 1, []],
   ['מזומן', 'expense', 0, 1, []],
-  ['מזון וטואלטיקה', 'expense', 0, 0, [['חד פעמי', 0, 0], ['סופרמרקט', 0, 0], ['פארם', 0, 0], ['פירות וירקות', 0, 0]]],
+  ['מזון וטואלטיקה', 'expense', 0, 0, [['אוכל לשבת', 0, 0], ['חד פעמי', 0, 0], ['סופרמרקט', 0, 0], ['פארם', 0, 0], ['פירות וירקות', 0, 0]]],
   ['מיסים, דוחות ועמלות', 'expense', 0, 0, [['עמלות אשראי', 1, 0], ['עמלות בנק', 1, 0], ['תשלום דוחות', 0, 0]]],
   ['מנויים ושירותים דיגיטליים', 'expense', 1, 0, []],
   ['נופש', 'expense', 0, 1, [['אטרקציות', 0, 1], ['טיסות', 0, 1], ['כסף מזומן', 0, 1], ['מחייה ומזון', 0, 1], ['מלונות', 0, 1], ['שופינג', 0, 1], ['תחבורה', 0, 1], ['תקשורת', 0, 1]]],

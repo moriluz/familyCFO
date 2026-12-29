@@ -1,6 +1,7 @@
 import { getDb, type DB } from './db/connection.js';
 import { categorizeTransactions, deriveKinds } from './ingest/classify.js';
 import { matchImmediateCardDebits, matchInternalTransfers, reconcileCardBills } from './ingest/transfers.js';
+import { supersedePendingDuplicates } from './ingest/pending.js';
 import { refreshRecurring } from './analytics/recurring.js';
 import { suggestScheduledItems } from './analytics/scheduled.js';
 import { suggestPaybacks } from './analytics/paybacks.js';
@@ -25,6 +26,7 @@ export async function runPipeline(db: DB = getDb(), opts: PipelineOptions = {}):
     try { await refreshBoiRates(db); } catch (err) { console.warn('  FX rates not refreshed:', (err as Error).message); }
     try { await refreshQuotes(db, 0); await refreshHistory(db); } catch (err) { console.warn('  stock prices not refreshed:', (err as Error).message); }
   }
+  const pendingSuperseded = supersedePendingDuplicates(db).length;
   await categorizeTransactions(db, ids, opts.categoryApiUrl);
   deriveKinds(db, 'all');
   const cardBills = reconcileCardBills(db);
@@ -36,7 +38,7 @@ export async function runPipeline(db: DB = getDb(), opts: PipelineOptions = {}):
   const scheduled = suggestScheduledItems(db);
   const paybacks = suggestPaybacks(db);
   const alerts = refreshAlerts(db);
-  return { categorized: ids.length, cardBillsKept: cardBills.kept, cardBillsDemoted: cardBills.demoted, immediateDebits: debits.matched, debitCards: debits.debitCards.length, transfers, plannedMatched: planned.matched, plannedAmbiguous: planned.ambiguous, recurring, scheduled, paybacks, alerts };
+  return { categorized: ids.length, pendingSuperseded, cardBillsKept: cardBills.kept, cardBillsDemoted: cardBills.demoted, immediateDebits: debits.matched, debitCards: debits.debitCards.length, transfers, plannedMatched: planned.matched, plannedAmbiguous: planned.ambiguous, recurring, scheduled, paybacks, alerts };
 }
 
 // `npm run pipeline` — reprocess the database without scraping (set CATEGORY_API_URL to categorize via the API)

@@ -12,6 +12,10 @@ const SCHEDULED_KIND_ICONS: Record<string, ReactNode> = {
 };
 // 'planned' items live in their own list (הוצאות צפויות)
 const SCHEDULED_KIND_OPTIONS: PickerOption[] = Object.entries(SCHEDULED_KIND_LABELS).filter(([k]) => k !== 'planned').map(([k, v]) => ({ value: k, label: v, icon: SCHEDULED_KIND_ICONS[k] }));
+const INTERVAL_OPTIONS: PickerOption[] = [
+  { value: '1', label: 'כל חודש' },
+  { value: '2', label: 'אחת לחודשיים' },
+];
 
 /**
  * Everything the balance forecast plans with on a day of the month: salaries and other income, the
@@ -38,7 +42,7 @@ export function ScheduledManager() {
   return (
     <>
       <p className="-mt-2 mb-3 text-xs leading-relaxed text-muted-foreground">
-        כל פריט פעיל נכנס לתחזית היתרה ביום שלו בחודש, מהחשבון שלו — אלא אם כבר ירד החודש (מזוהה לפי ״תיאור בדף הבנק״).
+        כל פריט פעיל נכנס לתחזית היתרה ביום שלו, לפי התדירות שלו, מהחשבון שלו — אלא אם כבר ירד בחודש היעד (מזוהה לפי ״תיאור בדף הבנק״).
         אומדן חיוב כרטיס משמש רק כשהכרטיס עוד לא דיווח על החיוב. פריטים שהוסרו לא נספרים בשום חישוב.
       </p>
       {incomeAndCards.length > 0 && <div className="scroll-x card-bleed"><ScheduledTable items={incomeAndCards} all={all} onPatch={onPatch} /></div>}
@@ -78,7 +82,7 @@ function ScheduledTable({ items, all, dismissed, onPatch }: {
 }) {
   return (
     <table className={`table ${dismissed ? 'mt-3 opacity-70' : ''}`}>
-      <thead><tr><th>שם</th><th>מקור</th><th>סוג</th><th className="w-28">סכום</th><th className="w-20">יום</th><th>חשבון</th><th>של מי</th>
+      <thead><tr><th>שם</th><th>מקור</th><th>סוג</th><th className="w-28">סכום</th><th className="w-20">יום</th><th className="w-32">תדירות</th><th>חשבון</th><th>של מי</th>
         <th title="הטקסט בדף הבנק שלפיו מזהים שהתשלום כבר ירד החודש">תיאור בדף הבנק</th><th>סטטוס</th><th /></tr></thead>
       <tbody>
         {items.map(s => {
@@ -95,6 +99,8 @@ function ScheduledTable({ items, all, dismissed, onPatch }: {
                 onChange={v => v && onPatch(path, { kind: v })} /></td>
               <td className="min-w-28"><input className="input py-1 num" type="number" defaultValue={s.amount} onBlur={e => Number(e.target.value) !== s.amount && onPatch(path, { amount: Number(e.target.value), amountMode: 'fixed' })} /></td>
               <td className="min-w-20"><input className="input py-1 num" type="number" min={1} max={31} defaultValue={s.dayOfMonth} onBlur={e => Number(e.target.value) !== s.dayOfMonth && onPatch(path, { dayOfMonth: Number(e.target.value) })} /></td>
+              <td className="min-w-32"><Picker className="input py-1" value={String(s.intervalMonths ?? 1)} options={INTERVAL_OPTIONS} searchable={false}
+                onChange={v => v && Number(v) !== (s.intervalMonths ?? 1) && onPatch(path, { intervalMonths: Number(v) })} /></td>
               <td className="min-w-36"><AccountSelect className="input py-1" kind="bank" value={s.bankAccountId} onChange={id => onPatch(path, { bankAccountId: id })} /></td>
               <td className="min-w-28"><MemberSelect className="input py-1" value={s.memberId} emptyLabel="משותף" onChange={id => onPatch(path, { memberId: id })} /></td>
               <td className="min-w-32">{s.kind === 'card_charge' ? <span className="text-xs text-zinc-400">—</span> : (

@@ -99,6 +99,111 @@ export function ForecastChart({ points, buffer, events = [], height = 260, lowes
   );
 }
 
+/**
+ * Two balance projections on one chart — the forecast as it is (dashed) and a what-if scenario —
+ * with the buffer line and markers on days the scenario changes something.
+ */
+export function ScenarioChart({ base, scenario, buffer, events = [], height = 300, selectedDate, onSelectDate }: {
+  base: ForecastPoint[]; scenario: ForecastPoint[]; buffer: number; events?: (ForecastEvent & { changed?: boolean })[]; height?: number;
+  selectedDate?: string | null; onSelectDate?: (date: string | null) => void;
+}) {
+  const id = useId().replace(/:/g, '');
+  const data = scenario.map((p, i) => ({ date: p.date, scenario: p.expected, base: base[i]?.expected ?? null, band: [p.low, p.high] as [number, number] }));
+  const changed = eventsByDate(events.filter(e => e.changed));
+  return (
+    <div>
+      <Legend items={[{ label: 'התרחיש', color: 'var(--chart-1)', line: true }, { label: 'התחזית היום', color: 'var(--muted-foreground)', line: true }]} />
+      <div dir="ltr" style={{ height }} className={onSelectDate ? 'cursor-pointer' : ''}>
+        <ResponsiveContainer>
+          <ComposedChart data={data} margin={{ top: 10, right: 10, bottom: 0, left: 0 }}
+            onClick={state => {
+              const label = (state as { activeLabel?: string | number } | null)?.activeLabel;
+              if (onSelectDate && label != null) onSelectDate(String(label) === selectedDate ? null : String(label));
+            }}>
+            <defs>
+              <linearGradient id={`sc-${id}`} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="var(--chart-1)" stopOpacity={0.28} />
+                <stop offset="100%" stopColor="var(--chart-1)" stopOpacity={0} />
+              </linearGradient>
+            </defs>
+            <CartesianGrid strokeDasharray="3 4" vertical={false} />
+            <XAxis dataKey="date" tick={axis} tickFormatter={d => day(d)} minTickGap={28} axisLine={false} tickLine={false} />
+            <YAxis tick={axis} tickFormatter={compact} width={48} axisLine={false} tickLine={false} />
+            <Tooltip cursor={{ stroke: 'var(--chart-1)', strokeOpacity: 0.35, strokeDasharray: '3 3' }}
+              content={({ active, payload, label }) => {
+                if (!active || !payload?.length || label == null) return null;
+                const row = payload[0].payload as { scenario: number; base: number | null };
+                const diff = row.scenario - (row.base ?? 0);
+                return (
+                  <TooltipCard title={day(String(label))}
+                    rows={[
+                      { label: 'בתרחיש', value: money(row.scenario), color: 'var(--chart-1)' },
+                      { label: 'בתחזית היום', value: money(row.base), color: 'var(--muted-foreground)' },
+                      { label: 'הפרש', value: <span className={diff < 0 ? 'text-negative' : diff > 0 ? 'text-positive' : ''}>{money(diff)}</span> },
+                      ...(changed.get(String(label)) ?? []).map(e => ({ label: e.name, value: <span className={e.amount < 0 ? 'text-negative' : 'text-positive'}>{money(e.amount)}</span> })),
+                    ]}
+                    footer={onSelectDate ? <span className="text-[10px]">לחצו על היום לפירוט</span> : undefined} />
+                );
+              }} />
+            <Area type="monotone" dataKey="band" stroke="none" fill="var(--chart-1)" fillOpacity={0.07} isAnimationActive={false} />
+            <Area type="monotone" dataKey="scenario" stroke="none" fill={`url(#sc-${id})`} animationDuration={700} animationEasing={EASE} />
+            <Line type="monotone" dataKey="base" stroke="var(--muted-foreground)" strokeWidth={1.75} strokeDasharray="5 4" dot={false} isAnimationActive={false} name="היום" />
+            <Line type="monotone" dataKey="scenario" stroke="var(--chart-1)" strokeWidth={2.5} animationDuration={700} animationEasing={EASE} name="תרחיש"
+              activeDot={{ r: 5, strokeWidth: 2, stroke: 'var(--card)' }}
+              dot={(props: { cx?: number; cy?: number; payload?: { date: string } }) => {
+                const evs = props.payload ? changed.get(props.payload.date) : undefined;
+                if (!evs || props.cx == null || props.cy == null) return <g key={`${props.payload?.date}-none`} />;
+                const net = evs.reduce((s, e) => s + e.amount, 0);
+                return <circle key={props.payload!.date} cx={props.cx} cy={props.cy} r={4.5} fill={net >= 0 ? 'var(--positive)' : 'var(--negative)'} stroke="var(--card)" strokeWidth={2} />;
+              }} />
+            <ReferenceLine y={buffer} stroke="var(--chart-3)" strokeDasharray="5 4" label={{ value: 'כרית', position: 'insideTopLeft', fontSize: 11, fill: 'var(--chart-3)' }} />
+            <ReferenceLine y={0} stroke="var(--negative)" strokeOpacity={0.45} />
+            {selectedDate && <ReferenceLine x={selectedDate} stroke="var(--chart-1)" strokeWidth={2} />}
+          </ComposedChart>
+        </ResponsiveContainer>
+      </div>
+    </div>
+  );
+}
+
+/** Several balance projections against the forecast as it is (dashed). */
+export function CompareChart({ base, series, buffer, height = 320 }: {
+  base: ForecastPoint[]; series: { key: string; name: string; color: string; points: ForecastPoint[] }[]; buffer: number; height?: number;
+}) {
+  const data = base.map((p, i) => ({ date: p.date, base: p.expected, ...Object.fromEntries(series.map(s => [s.key, s.points[i]?.expected ?? null])) }));
+  return (
+    <div>
+      <Legend items={[{ label: 'התחזית היום', color: 'var(--muted-foreground)', line: true }, ...series.map(s => ({ label: s.name, color: s.color, line: true }))]} />
+      <div dir="ltr" style={{ height }}>
+        <ResponsiveContainer>
+          <ComposedChart data={data} margin={{ top: 10, right: 10, bottom: 0, left: 0 }}>
+            <CartesianGrid strokeDasharray="3 4" vertical={false} />
+            <XAxis dataKey="date" tick={axis} tickFormatter={d => day(d)} minTickGap={28} axisLine={false} tickLine={false} />
+            <YAxis tick={axis} tickFormatter={compact} width={48} axisLine={false} tickLine={false} />
+            <Tooltip cursor={{ stroke: 'var(--chart-1)', strokeOpacity: 0.35, strokeDasharray: '3 3' }}
+              content={({ active, payload, label }) => {
+                if (!active || !payload?.length || label == null) return null;
+                const row = payload[0].payload as Record<string, number>;
+                return (
+                  <TooltipCard title={day(String(label))}
+                    rows={[{ label: 'התחזית היום', value: money(row.base), color: 'var(--muted-foreground)' },
+                      ...series.map(s => ({ label: s.name, value: <>{money(row[s.key])} <span className={row[s.key] - row.base < 0 ? 'text-negative' : 'text-positive'}>({money(row[s.key] - row.base)})</span></>, color: s.color }))]} />
+                );
+              }} />
+            <Line type="monotone" dataKey="base" stroke="var(--muted-foreground)" strokeWidth={1.75} strokeDasharray="5 4" dot={false} isAnimationActive={false} />
+            {series.map(s => (
+              <Line key={s.key} type="monotone" dataKey={s.key} stroke={s.color} strokeWidth={2.25} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: 'var(--card)' }}
+                animationDuration={700} animationEasing={EASE} />
+            ))}
+            <ReferenceLine y={buffer} stroke="var(--chart-3)" strokeDasharray="5 4" label={{ value: 'כרית', position: 'insideTopLeft', fontSize: 11, fill: 'var(--chart-3)' }} />
+            <ReferenceLine y={0} stroke="var(--negative)" strokeOpacity={0.45} />
+          </ComposedChart>
+        </ResponsiveContainer>
+      </div>
+    </div>
+  );
+}
+
 function DayTooltip({ date, point, events, dailyRate }: { date: string; point?: ForecastPoint; events: ForecastEvent[]; dailyRate: number }) {
   return (
     <TooltipCard

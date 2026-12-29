@@ -14,6 +14,8 @@ import { scrapeState, startScrape, submitOtp } from '../scrapeJob.js';
 import { toApi } from '../crud.js';
 import { monthPlan } from '../../analytics/commitments.js';
 import { parseFilter } from './transactions.js';
+import { applyChangeToData, compareScenarios, whatIf, type WhatIfChange } from '../../analytics/whatif.js';
+import type { RetirementParams } from '../../analytics/retirement.js';
 
 type Q = Record<string, string | undefined>;
 
@@ -65,6 +67,52 @@ export function analyticsRoutes(app: FastifyInstance, db: DB): void {
   app.get('/api/forecast', async req => {
     const q = req.query as Q;
     return buildForecast(db, { memberId: q.member ? Number(q.member) : undefined, horizonDays: Number(q.days ?? 60) });
+  });
+
+  // what-if: the forecast with and without a set of changes (nothing is saved)
+  type WhatIfBody = { changes?: WhatIfChange[]; months?: number; member?: number | null; retirement?: RetirementParams };
+  const whatIfOpts = (b: WhatIfBody) => ({ months: Number(b.months) || 6, memberId: b.member ?? undefined, retirement: b.retirement ?? {} });
+  app.post('/api/whatif', async req => {
+    const b = (req.body ?? {}) as WhatIfBody;
+    return whatIf(db, Array.isArray(b.changes) ? b.changes : [], whatIfOpts(b));
+  });
+  app.post('/api/whatif/compare', async req => {
+    const b = (req.body ?? {}) as WhatIfBody & { scenarios?: { key: string; name: string; changes: WhatIfChange[] }[] };
+    return compareScenarios(db, (b.scenarios ?? []).slice(0, 6), whatIfOpts(b));
+  });
+  // turn one change into real data (a scheduled item, a planned expense or a budget)
+  app.post('/api/whatif/apply', async req => {
+    const b = (req.body ?? {}) as { change: WhatIfChange; member?: number | null };
+    return applyChangeToData(db, b.change, { memberId: b.member ?? undefined });
+  });
+
+  // saved scenarios
+  const scenarioRow = (r: Record<string, unknown>) => ({ id: r.id, name: r.name, months: r.months, changes: JSON.parse(String(r.changes)), updatedAt: r.updated_at });
+  app.get('/api/whatif/scenarios', async () =>
+    (db.prepare(`SELECT * FROM whatif_scenarios ORDER BY updated_at DESC, id DESC`).all() as Record<string, unknown>[]).map(scenarioRow));
+  const scenarioValues = (b: Record<string, unknown>) => {
+    const name = String(b.name ?? '').trim();
+    if (!name || !Array.isArray(b.changes)) throw Object.assign(new Error('צריך שם לתרחיש'), { statusCode: 400 });
+    return { name, months: Number(b.months) || 6, changes: JSON.stringify(b.changes) };
+  };
+  const nameTaken = (e: unknown) => String((e as Error).message).includes('UNIQUE') ? Object.assign(new Error('כבר יש תרחיש בשם הזה'), { statusCode: 409 }) : e;
+  app.post('/api/whatif/scenarios', async req => {
+    try {
+      const id = db.prepare(`INSERT INTO whatif_scenarios (name, months, changes) VALUES (@name, @months, @changes)`).run(scenarioValues(req.body as Record<string, unknown>)).lastInsertRowid;
+      return scenarioRow(db.prepare(`SELECT * FROM whatif_scenarios WHERE id = ?`).get(id) as Record<string, unknown>);
+    } catch (e) { throw nameTaken(e); }
+  });
+  app.put('/api/whatif/scenarios/:id', async req => {
+    const id = Number((req.params as { id: string }).id);
+    try {
+      db.prepare(`UPDATE whatif_scenarios SET name = @name, months = @months, changes = @changes, updated_at = CURRENT_TIMESTAMP WHERE id = @id`)
+        .run({ ...scenarioValues(req.body as Record<string, unknown>), id });
+    } catch (e) { throw nameTaken(e); }
+    return scenarioRow(db.prepare(`SELECT * FROM whatif_scenarios WHERE id = ?`).get(id) as Record<string, unknown>);
+  });
+  app.delete('/api/whatif/scenarios/:id', async req => {
+    db.prepare(`DELETE FROM whatif_scenarios WHERE id = ?`).run(Number((req.params as { id: string }).id));
+    return { ok: true };
   });
 
   app.get('/api/cards/upcoming', async () => upcomingCardCharges(db, loadTransactions(db)));

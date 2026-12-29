@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { legacyIdentifier, normalizeTransactions, type ScrapedTransaction } from '../src/ingest/normalize.js';
 import { saveTransactions } from '../src/db/ingestRepo.js';
-import { applyRules, deriveKinds, findCategory, getOrCreateCategory, kindFor } from '../src/ingest/classify.js';
+import { supersedePendingDuplicates } from '../src/ingest/pending.js';
+import { applyRules, categorizeTransactions, deriveKinds, findCategory, getOrCreateCategory, kindFor, parseWeekdays, ruleMatches } from '../src/ingest/classify.js';
 import { openDb } from '../src/db/connection.js';
 import { matchImmediateCardDebits, matchInternalTransfers, reconcileCardBills } from '../src/ingest/transfers.js';
 import { inferBillingAccounts } from '../src/analytics/cards.js';
@@ -68,6 +69,73 @@ describe('saveTransactions', () => {
     const res = saveTransactions(db, normalizeTransactions('max:1', [scraped({ identifier: 'R1' })]));
     expect(res.updated).toBe(1);
     expect(db.prepare(`SELECT status, charged_amount FROM transactions`).get()).toEqual({ status: 'completed', charged_amount: -18 });
+  });
+
+  it('turns a pending row into the completed one when the purchase date shifts by a day', () => {
+    const db = testDb();
+    addAccount(db, 'visaCal:1', 'card');
+    saveTransactions(db, normalizeTransactions('visaCal:1', [scraped({
+      date: '2026-11-07T06:36:09.000Z',
+      processedDate: '2026-11-07T06:36:09.000Z',
+      status: 'pending' as ScrapedTransaction['status'],
+      description: 'סופרפארם אונליין',
+      originalAmount: -598,
+      chargedAmount: -598,
+    })]));
+    const res = saveTransactions(db, normalizeTransactions('visaCal:1', [scraped({
+      date: '2026-11-08T04:47:12.000Z',
+      processedDate: '2026-12-01T22:00:00.000Z',
+      identifier: 'R598',
+      description: 'סופרפארם אונליין',
+      originalAmount: -598,
+      chargedAmount: -598,
+    })]));
+    expect(res).toEqual({ insertedIds: [], updated: 1 });
+    expect(db.prepare(`SELECT COUNT(1) FROM transactions`).pluck().get()).toBe(1);
+    expect(db.prepare(`SELECT status, charged_amount, substr(date, 1, 10) AS d FROM transactions`).get())
+      .toEqual({ status: 'completed', charged_amount: -598, d: '2026-11-08' });
+  });
+
+  it('does not merge a pending row with a different amount or a date more than 3 days away', () => {
+    const db = testDb();
+    addAccount(db, 'visaCal:1', 'card');
+    saveTransactions(db, normalizeTransactions('visaCal:1', [scraped({
+      status: 'pending' as ScrapedTransaction['status'],
+      chargedAmount: 0,
+      date: '2026-11-01T12:00:00.000Z',
+      description: 'ארומה',
+    })]));
+    // different amount, date only one day later
+    expect(saveTransactions(db, normalizeTransactions('visaCal:1', [scraped({
+      identifier: 'AMT',
+      date: '2026-11-02T12:00:00.000Z',
+      description: 'ארומה',
+      originalAmount: -19,
+      chargedAmount: -19,
+    })])).insertedIds).toHaveLength(1);
+    // same amount, four days later — outside the window
+    expect(saveTransactions(db, normalizeTransactions('visaCal:1', [scraped({
+      identifier: 'DAY',
+      date: '2026-11-05T12:00:00.000Z',
+      description: 'ארומה',
+    })])).insertedIds).toHaveLength(1);
+    expect(db.prepare(`SELECT COUNT(1) FROM transactions`).pluck().get()).toBe(3);
+  });
+
+  it('supersedes an already-saved pending duplicate and keeps its category and notes', () => {
+    const db = testDb();
+    addAccount(db, 'visaCal:1', 'card');
+    const cat = Number(db.prepare(`INSERT INTO categories (name) VALUES ('פארם')`).run().lastInsertRowid);
+    const pendingId = addTx(db, { account: 'visaCal:1', date: '2026-11-07', description: 'סופרפארם אונליין', amount: -598, status: 'pending' });
+    db.prepare(`UPDATE transactions SET category_id = ?, category_source = 'manual', notes = 'keep me' WHERE id = ?`).run(cat, pendingId);
+    const completedId = addTx(db, { account: 'visaCal:1', date: '2026-11-08', description: 'סופרפארם אונליין', amount: -598, status: 'completed' });
+    expect(supersedePendingDuplicates(db)).toEqual([
+      { pendingId, completedId, date: expect.any(String), description: 'סופרפארם אונליין', amount: -598 },
+    ]);
+    expect(db.prepare(`SELECT COUNT(1) FROM transactions`).pluck().get()).toBe(1);
+    expect(db.prepare(`SELECT category_id, category_source, notes, status FROM transactions WHERE id = ?`).get(completedId))
+      .toEqual({ category_id: cat, category_source: 'manual', notes: 'keep me', status: 'completed' });
+    expect(db.prepare(`SELECT COUNT(1) FROM transactions WHERE id = ?`).pluck().get(pendingId)).toBe(0);
   });
 });
 
@@ -204,3 +272,73 @@ describe('a new database', () => {
     expect(db.prepare(`SELECT kind FROM categories WHERE name = 'משכורת'`).pluck().get()).toBe('income');
   });
 });
+
+describe('rules with a day-of-week condition', () => {
+  const friday = '2026-10-23'; // Friday in Asia/Jerusalem (still DST, matches addTx's +03:00 midnight)
+  const thursday = '2026-10-22';
+
+  function setup() {
+    const db = testDb();
+    addAccount(db, 'visaCal:1', 'card');
+    const shabbat = Number(db.prepare(`INSERT INTO categories (name) VALUES ('אוכל לשבת')`).run().lastInsertRowid);
+    const restaurants = Number(db.prepare(`INSERT INTO categories (name) VALUES ('מסעדות ובילויים')`).run().lastInsertRowid);
+    db.prepare(`
+      INSERT INTO category_rules (match_type, pattern, set_category_id, priority, weekdays, exclude_pattern, charge_direction)
+      VALUES ('contains', 'wolt', ?, 20, ?, 'plus|פלוס|מנוי', 'debit')
+    `).run(shabbat, JSON.stringify([5]));
+    return { db, shabbat, restaurants };
+  }
+
+  it('parses weekday names and numbers', () => {
+    expect(parseWeekdays([5, 'friday', 'Fri'])).toEqual([5]);
+    expect(parseWeekdays('[5]')).toEqual([5]);
+    expect(parseWeekdays(null)).toBeNull();
+  });
+
+  it('categorizes a Friday Wolt purchase, but not a weekday, a Plus subscription, or a refund', () => {
+    const { db, shabbat } = setup();
+    const fri = addTx(db, { account: 'visaCal:1', date: friday, description: 'WOLT', amount: -163 });
+    const thu = addTx(db, { account: 'visaCal:1', date: thursday, description: 'WOLT', amount: -78 });
+    const plus = addTx(db, { account: 'visaCal:1', date: friday, description: 'Wolt Plus', amount: -29.9 });
+    const refund = addTx(db, { account: 'visaCal:1', date: friday, description: 'WOLT', amount: 15.9 });
+    applyRules(db, 'all');
+    const cat = (id: number) => db.prepare(`SELECT category_id FROM transactions WHERE id = ?`).pluck().get(id);
+    expect(cat(fri)).toBe(shabbat);
+    expect(cat(thu)).toBeNull();
+    expect(cat(plus)).toBeNull();
+    expect(cat(refund)).toBeNull();
+  });
+
+  it('does not let a Friday rule category leak through the same-description cache to a weekday', async () => {
+    const { db, shabbat, restaurants } = setup();
+    const fri = addTx(db, { account: 'visaCal:1', date: friday, description: 'WOLT', amount: -163 });
+    applyRules(db, [fri]);
+    expect(db.prepare(`SELECT category_id FROM transactions WHERE id = ?`).pluck().get(fri)).toBe(shabbat);
+
+    const thu = addTx(db, { account: 'visaCal:1', date: thursday, description: 'WOLT', amount: -78 });
+    await categorizeTransactions(db, [thu]);
+    expect(db.prepare(`SELECT category_id, category_source FROM transactions WHERE id = ?`).get(thu))
+      .toEqual({ category_id: null, category_source: null });
+
+    // a weekday already in restaurants stays there, and a later weekday can still cache from it
+    db.prepare(`UPDATE transactions SET category_id = ?, category_source = 'scraper' WHERE id = ?`).run(restaurants, thu);
+    const thu2 = addTx(db, { account: 'visaCal:1', date: '2026-10-15', description: 'WOLT', amount: -50 });
+    await categorizeTransactions(db, [thu2]);
+    expect(db.prepare(`SELECT category_id, category_source FROM transactions WHERE id = ?`).get(thu2))
+      .toEqual({ category_id: restaurants, category_source: 'cache' });
+  });
+
+  it('still matches a rule that has no weekday condition', () => {
+    const db = testDb();
+    addAccount(db, 'max:1', 'card');
+    const cat = Number(db.prepare(`INSERT INTO categories (name) VALUES ('פרסום')`).run().lastInsertRowid);
+    db.prepare(`INSERT INTO category_rules (match_type, pattern, set_category_id) VALUES ('contains', 'facebk', ?)`).run(cat);
+    const rule = db.prepare(`SELECT * FROM category_rules`).get() as Parameters<typeof ruleMatches>[0];
+    const id = addTx(db, { account: 'max:1', date: friday, description: 'FACEBK A1', amount: -79 });
+    const tx = db.prepare(`SELECT description, account_id, charged_amount, date FROM transactions WHERE id = ?`).get(id) as Parameters<typeof ruleMatches>[1];
+    expect(ruleMatches(rule, tx)).toBe(true);
+    applyRules(db, [id]);
+    expect(db.prepare(`SELECT category_id FROM transactions WHERE id = ?`).pluck().get(id)).toBe(cat);
+  });
+});
+

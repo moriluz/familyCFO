@@ -136,6 +136,8 @@ export interface RetirementParams {
   scopeMemberId?: number;
   /** true (default): the keren hishtalmut pays for the early years, even before it unlocks; false: it is kept for after the pension age */
   useKeren?: boolean;
+  /** what-if: money added to (or taken from) the liquid assets, e.g. a one-off purchase */
+  extraLiquid?: number;
 }
 
 type Row = Record<string, any>;
@@ -185,7 +187,7 @@ export function retirementOverview(db: DB, p: RetirementParams = {}, asOf = toda
     && !notLiquid(it.type) && !(it.type === 'kupat_gemel' && !it.liquidityDate)
     && (isKeren(it) ? useKeren : !it.liquidityDate || it.liquidityDate <= retireDate));
   const laterItems = nw.items.filter(it => it.group === 'asset' && !notLiquid(it.type) && !isKeren(it) && it.liquidityDate && it.liquidityDate > retireDate);
-  const liquidAssets = round(liquidItems.reduce((s, it) => s + it.valueIls, 0));
+  const liquidAssets = round(liquidItems.reduce((s, it) => s + it.valueIls, 0) + (p.extraLiquid ?? 0));
   const heldAssets = round(heldItems.reduce((s, it) => s + it.valueIls, 0));
 
   const pensionAssets = nw.items.filter(it => it.type === 'pension');

@@ -3,6 +3,7 @@ import { CARD_PAYMENT_PATTERN } from '../ingest/classify.js';
 import { BILL_COMPANY_PATTERNS } from '../ingest/transfers.js';
 import { listPlanned, plannedPayments, type PlannedPayment } from './planned.js';
 import { addDays, commitmentMatchers, dayInMonth, daysBetween, median, round, today, type Tx } from './common.js';
+import { isDueInMonth, scheduledInterval } from './interval.js';
 
 export interface CardCharge {
   cardAccountId: string;
@@ -247,6 +248,7 @@ export function upcomingCardCharges(db: DB, txs: Tx[], asOf = today()): CardChar
       const [y, m] = purchaseMonth.split('-').map(Number);
       const purchaseDate = dayInMonth(y, m - 1, f.day);
       if ((f.startDate && purchaseDate < f.startDate) || (f.endDate && purchaseDate > f.endDate)) continue;
+      if (!isDueInMonth({ interval_months: f.intervalMonths, start_date: f.startDate, end_date: f.endDate }, purchaseMonth)) continue;
       const chargeMonth = addMonths(purchaseMonth, f.lag);
       if (chargeMonth < asOf.slice(0, 7) || chargeMonth > horizon) continue;
       // already reported by the card — it's part of knownAmount
@@ -286,6 +288,7 @@ export function upcomingCardCharges(db: DB, txs: Tx[], asOf = today()): CardChar
 
 interface CardCommitment {
   id: number; name: string; cardAccountId: string; amount: number; day: number;
+  intervalMonths: number;
   startDate: string | null; endDate: string | null;
   /** the card rows that paid it so far */
   rows: Tx[];
@@ -295,9 +298,9 @@ interface CardCommitment {
 
 /** Confirmed fixed payments made with a card, with the rows that paid them and their billing lag. */
 export function cardCommitments(db: DB, txs: Tx[]): CardCommitment[] {
-  const items = db.prepare(`SELECT id, name, amount, day_of_month, card_account_id, start_date, end_date FROM scheduled_items
+  const items = db.prepare(`SELECT id, name, amount, day_of_month, interval_months, card_account_id, start_date, end_date FROM scheduled_items
     WHERE card_account_id IS NOT NULL AND kind IN ('fixed_expense','loan','mortgage') AND status = 'confirmed'`).all() as
-    { id: number; name: string; amount: number; day_of_month: number; card_account_id: string; start_date: string | null; end_date: string | null }[];
+    { id: number; name: string; amount: number; day_of_month: number; interval_months: number; card_account_id: string; start_date: string | null; end_date: string | null }[];
   const matchers = new Map(commitmentMatchers(db).map(m => [m.id, m]));
   return items.map(item => {
     const m = matchers.get(item.id);
@@ -305,7 +308,7 @@ export function cardCommitments(db: DB, txs: Tx[]): CardCommitment[] {
     const lags = rows.map(t => monthsBetween(t.date.slice(0, 7), t.processedDate.slice(0, 7)));
     return {
       id: item.id, name: item.name, cardAccountId: item.card_account_id, amount: round(Math.abs(item.amount)), day: item.day_of_month,
-      startDate: item.start_date, endDate: item.end_date, rows,
+      intervalMonths: scheduledInterval(item), startDate: item.start_date, endDate: item.end_date, rows,
       lag: lags.length ? Math.max(0, Math.round(median(lags))) : 1,
     };
   });
